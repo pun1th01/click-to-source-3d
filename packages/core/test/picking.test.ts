@@ -76,6 +76,43 @@ describe("pickAt: what a click means", () => {
     expect(pickAt(scene, camera, { x: on.x, y: on.y }, undefined, 720)?.object.name).toBe("line");
     expect(pickAt(scene, camera, { x: off.x, y: off.y }, undefined, 720)).toBeNull();
   });
+
+  /** Dust in the air: points drawn a few pixels across, like a ShaderMaterial's. */
+  function dust(...at: THREE.Vector3[]) {
+    const points = new THREE.Points(new THREE.BufferGeometry().setFromPoints(at), new THREE.PointsMaterial({ size: 0.02 }));
+    points.name = "dust";
+    return points;
+  }
+
+  // three reports a point hit on the ray itself, so how far the point really is from
+  // the click has to come from distanceToRay. Measured from the hit point, it was
+  // always zero, and any speck within three's whole world unit took the click.
+  it("doesn't let dust near the line of a click take it from what is behind", () => {
+    const scene = new THREE.Scene();
+    scene.add(dust(new THREE.Vector3(0.4, 0, 5)), box("sign", 0));
+    scene.updateMatrixWorld(true);
+
+    expect(pickAt(scene, cameraLookingAtOrigin(), { x: 0, y: 0 }, undefined, 720)?.object.name).toBe("sign");
+  });
+
+  // A point behind the camera is reported at the camera itself, distance zero.
+  it("doesn't pick a point behind the camera", () => {
+    const scene = new THREE.Scene();
+    scene.add(dust(new THREE.Vector3(0, 0.3, 10.5)), box("sign", 0));
+    scene.updateMatrixWorld(true);
+
+    expect(pickAt(scene, cameraLookingAtOrigin(), { x: 0, y: 0 }, undefined, 720)?.object.name).toBe("sign");
+  });
+
+  it("still finds a point when a click lands on it", () => {
+    const scene = new THREE.Scene();
+    scene.add(dust(new THREE.Vector3(1, 1, 3)));
+    scene.updateMatrixWorld(true);
+
+    const camera = cameraLookingAtOrigin();
+    const on = new THREE.Vector3(1, 1, 3).project(camera);
+    expect(pickAt(scene, camera, { x: on.x, y: on.y }, undefined, 720)?.object.name).toBe("dust");
+  });
 });
 
 describe("pickAt", () => {

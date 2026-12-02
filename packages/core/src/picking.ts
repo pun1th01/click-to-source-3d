@@ -92,6 +92,14 @@ function isCloseEnough(
     const material = thin.material as THREE.PointsMaterial;
     const size = material.size ?? 0;
     tolerance = Math.max(tolerance, (material.sizeAttenuation ? size : size * pixel) / 2);
+    // three puts a point's hit on the ray itself, at its nearest spot to the point, so
+    // measured from there every point within three's whole world unit was a match.
+    // How far the point really is from the click: from the point, in the world.
+    const position = (thin.geometry as THREE.BufferGeometry).getAttribute("position");
+    if (position && hit.index !== undefined && hit.index < position.count) {
+      const point = new THREE.Vector3().fromBufferAttribute(position, hit.index).applyMatrix4(thin.matrixWorld);
+      return ray.distanceToPoint(point) <= tolerance;
+    }
   }
   return ray.distanceToPoint(hit.point) <= tolerance;
 }
@@ -168,10 +176,19 @@ export function pickAt(
     }
   });
 
+  // Nothing nearer than the camera's near plane is drawn. Without this, a point
+  // behind the camera counts too: three reports it at the camera, distance zero.
+  const near = raycaster.near;
+  const perspective = camera as THREE.PerspectiveCamera;
+  if (perspective.isPerspectiveCamera) {
+    raycaster.near = Math.max(near, perspective.near);
+  }
+
   let hits: THREE.Intersection[];
   try {
     hits = raycaster.intersectObject(scene, true);
   } finally {
+    raycaster.near = near;
     for (const [mesh, original] of swapped) {
       mesh.boundingSphere = original;
     }

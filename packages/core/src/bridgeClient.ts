@@ -3,6 +3,7 @@ import {
   BRIDGE_HELLO_EVENT,
   BRIDGE_QUERY_EVENT,
   BRIDGE_REPLY_EVENT,
+  sceneText,
   type BridgeQuery,
   type ProvenanceAddress,
   type SourceStamp,
@@ -147,7 +148,7 @@ function describe(object: THREE.Object3D, ordinal: number) {
         }
       : null,
     kind: instanced.isInstancedMesh ? "InstancedMesh" : object.type,
-    name: object.name || null,
+    name: object.name ? sceneText(object.name) : null,
     count: instanced.isInstancedMesh ? instanced.count : null,
   };
 }
