@@ -1,4 +1,4 @@
-import { READ_FILE_PATH, WRITE_FILE_PATH } from "@click-to-source-3d/shared";
+import { READ_FILE_PATH, USAGES_PATH, WRITE_FILE_PATH } from "@click-to-source-3d/shared";
 
 /**
  * Everything here goes through the dev server's endpoints rather than
@@ -90,6 +90,19 @@ export async function postJson(
   path: string,
   body: unknown
 ): Promise<Record<string, unknown>> {
+  return requestJson(options, path, body);
+}
+
+/** GETs a JSON answer from the dev server. */
+export async function getJson(options: DevServerOptions, path: string): Promise<Record<string, unknown>> {
+  return requestJson(options, path, undefined);
+}
+
+async function requestJson(
+  options: DevServerOptions,
+  path: string,
+  body: unknown
+): Promise<Record<string, unknown>> {
   const url = `${options.origin.replace(/\/+$/, "")}${path}`;
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -99,9 +112,9 @@ export async function postJson(
 
   try {
     response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      ...(body === undefined
+        ? { method: "GET" }
+        : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
       signal: controller.signal,
       // Deliberately no Origin header: the endpoints admit a non-browser
       // client precisely so tooling can drive them.
@@ -181,4 +194,22 @@ export async function editParameter(
   }
 ): Promise<void> {
   await postJson(options, WRITE_FILE_PATH, edit);
+}
+
+/** Every line of the project that uses an object, from where it was made. */
+export async function findUsages(
+  options: DevServerOptions,
+  input: {
+    file: string;
+    line: number;
+    column?: number;
+    trace?: Array<{ name: string; calledAt?: { file: string; line: number; column?: number } }>;
+  }
+): Promise<Record<string, unknown>> {
+  return postJson(options, USAGES_PATH, {
+    file: input.file,
+    line: input.line,
+    ...(input.column !== undefined ? { column: input.column } : {}),
+    ...(input.trace ? { frames: input.trace.map((frame) => ({ name: frame.name, calledAt: frame.calledAt })) } : {}),
+  });
 }

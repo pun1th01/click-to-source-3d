@@ -172,6 +172,30 @@ export function describeCall(
       }
       case "get_canvas_screenshot":
         return { ...base, result: `${inner.width}×${inner.height} image` };
+      case "find_usages": {
+        const usages = (result.usages as unknown[] | undefined)?.length ?? 0;
+        return {
+          ...base,
+          detail: file && line ? `${file}:${line}` : file,
+          result: result.status === "ready" ? many(usages, "line") : String(result.reason ?? "not found"),
+        };
+      }
+      case "sample_values": {
+        const changing = (inner.changing as unknown[] | undefined)?.length ?? 0;
+        return { ...base, detail: file && line ? `${file}:${line}` : "", result: `${many(changing, "value")} changing` };
+      }
+      case "get_device_info":
+        return {
+          ...base,
+          result:
+            result.status === "disabled"
+              ? "reading the computer is off"
+              : result.status !== "ready"
+                ? "still reading the hardware"
+                : result.slowFrames
+                  ? "frames are slow"
+                  : "the computer and the scene",
+        };
       default:
         return base;
     }
@@ -181,7 +205,9 @@ export function describeCall(
     return { ...activity, status: "error", result: outcome.error };
   }
 
-  const failure = "status" in result ? bridgeFailure(result) : null;
+  // Its own statuses, not the bridge's.
+  const failure =
+    "status" in result && tool !== "get_device_info" && tool !== "find_usages" ? bridgeFailure(result) : null;
   return failure ? { ...activity, status: "error", result: failure } : activity;
 }
 
@@ -198,13 +224,18 @@ export class ActivityReporter {
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
-    private readonly context: () => DevServerOptions,
+    private readonly context: () => DevServerOptions & { problem?: string },
     private readonly agent: () => { id: string; name: string }
   ) {}
 
   private send(report: Omit<AgentReport, "agent">): Promise<void> {
+    const context = this.context();
+    // Not announced to another project's dev server, whose panel would say it's connected.
+    if (context.problem) {
+      return Promise.resolve();
+    }
     return postJson(
-      { origin: this.context().origin, timeoutMs: REPORT_TIMEOUT_MS },
+      { origin: context.origin, timeoutMs: REPORT_TIMEOUT_MS },
       AGENT_REPORT_PATH,
       { agent: this.agent(), ...report }
     ).then(

@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DevServerEntry } from "@click-to-source-3d/shared";
-import { findDevServer, versionMismatch } from "../src/discovery.js";
+import { findDevServer, isLocalOrigin, otherDevServers, versionMismatch } from "../src/discovery.js";
 
 /** A pid that certainly belongs to no running process: one that has exited. */
 const deadPid = (() => {
@@ -56,11 +56,33 @@ describe("findDevServer", () => {
     expect(findDevServer(path.join(base, "repo"), directory)?.origin).toBe("http://localhost:5177");
   });
 
-  it("falls back to the most recent of any when none is related", () => {
+  it("finds an app the assistant was started inside", () => {
+    announce("app", { origin: "http://localhost:5181", root: path.join(base, "repo") });
+
+    expect(findDevServer(path.join(base, "repo", "src"), directory)?.origin).toBe("http://localhost:5181");
+  });
+
+  // An assistant working in one project must not read or edit another.
+  it("never chooses a dev server for an unrelated folder, and names those instead", () => {
     announce("old", { origin: "http://localhost:5178", root: path.join(base, "x"), startedAt: 1 });
     announce("new", { origin: "http://localhost:5179", root: path.join(base, "y"), startedAt: 2 });
 
-    expect(findDevServer(path.join(base, "z"), directory)?.origin).toBe("http://localhost:5179");
+    expect(findDevServer(path.join(base, "z"), directory)).toBeNull();
+    expect(otherDevServers(path.join(base, "z"), directory).map((entry) => entry.origin)).toEqual([
+      "http://localhost:5179",
+      "http://localhost:5178",
+    ]);
+    expect(otherDevServers(path.join(base, "x"), directory).map((entry) => entry.origin)).toEqual([
+      "http://localhost:5179",
+    ]);
+  });
+
+  // An announcement is a file anyone with access to the folder could write.
+  it("believes only an announcement of a server on this machine", () => {
+    announce("planted", { origin: "http://evil.example", root: path.join(base, "app"), startedAt: 9e15 });
+    announce("real", { origin: "http://localhost:5182", root: path.join(base, "app"), startedAt: 1 });
+
+    expect(findDevServer(path.join(base, "app"), directory)?.origin).toBe("http://localhost:5182");
   });
 
   // A dev server killed rather than stopped leaves its file behind.
@@ -76,6 +98,20 @@ describe("findDevServer", () => {
     announce("good", {});
 
     expect(findDevServer(path.join(base, "app"), directory)?.origin).toBe("http://localhost:5173");
+  });
+});
+
+describe("isLocalOrigin", () => {
+  it("accepts this machine's addresses", () => {
+    for (const origin of ["http://localhost:5173", "https://localhost", "http://127.0.0.1:5173", "http://[::1]:5173", "http://app.localhost:3000"]) {
+      expect(isLocalOrigin(origin)).toBe(true);
+    }
+  });
+
+  it("refuses everything else", () => {
+    for (const origin of ["http://evil.example", "http://192.168.1.4:5173", "http://localhost.evil.example", "file:///etc", "not a url", "http://127.0.0.1.evil.example"]) {
+      expect(isLocalOrigin(origin)).toBe(false);
+    }
   });
 });
 

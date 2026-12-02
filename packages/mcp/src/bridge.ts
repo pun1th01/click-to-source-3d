@@ -28,6 +28,7 @@ import { postJson, type DevServerOptions } from "./devServer.js";
 
 export type BridgeOutcome =
   | { status: "disabled"; reason: string }
+  | { status: "invalid"; reason: string }
   | { status: "disconnected" }
   | { status: "ambiguous"; pages: Array<{ pageId: number; url: string }> }
   | { status: "timeout"; pageId: number }
@@ -133,5 +134,21 @@ export function getCanvasScreenshot(
     options,
     { kind: "capture_canvas", maxSize: input.maxSize },
     { pageId: input.pageId, timeoutMs: 8000 }
+  );
+}
+
+/**
+ * An object's values over the next frames: which change, and between what. For a
+ * bug in something computed each frame, which no single moment shows.
+ */
+export function sampleValues(
+  options: DevServerOptions,
+  input: { target?: ObjectRef; seconds?: number; pageId?: number }
+): Promise<BridgeOutcome> {
+  const seconds = Math.min(5, Math.max(0.2, input.seconds ?? 2));
+  return ask(
+    options,
+    { kind: "sample_values", ...(input.target ? { target: input.target } : {}), seconds },
+    { pageId: input.pageId, timeoutMs: seconds * 1000 + 4000 }
   );
 }
