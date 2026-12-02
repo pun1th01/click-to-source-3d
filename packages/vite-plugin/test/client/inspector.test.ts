@@ -534,6 +534,37 @@ describe("the injected inspector", () => {
     return event;
   };
 
+  // Leaving the canvas for the panel within one frame: the hover waiting for that frame
+  // used to put the outline back after it was cleared, and it stayed while the pointer
+  // rested on the panel.
+  it("doesn't light up the object behind the panel when the pointer moves onto the panel", async () => {
+    const view = (inspector as unknown as { discovery: Discovery }).discovery.forCanvas(canvas)!;
+    const nextFrame = () => new Promise((resolve) => setTimeout(resolve, 60));
+    inspector.setInspecting(true);
+
+    canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 200, clientY: 200 }));
+    await nextFrame();
+    expect(view.layer.get("hover")?.object).toBe(world.box);
+
+    canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 210, clientY: 200 }));
+    shadow()
+      .querySelector(".toggle")!
+      .dispatchEvent(new PointerEvent("pointermove", { bubbles: true, composed: true, clientX: 210, clientY: 200 }));
+    await nextFrame();
+    expect(view.layer.get("hover")).toBeFalsy();
+  });
+
+  it("keeps what is selected at the top of the panel, named or by where it was made", () => {
+    inspector.setInspecting(true);
+    clickCanvas();
+
+    const body = shadow().querySelector(".panel .body:not([hidden])")!;
+    const title = body.firstElementChild!;
+    expect(title.matches("[data-cts-title]")).toBe(true);
+    // The box has no name: the function that made it says what it is.
+    expect(title.textContent).toBe("Mesh" + "from Scene()");
+  });
+
   it("shows a toggle button on the canvas", () => {
     const toggle = shadow().querySelector<HTMLButtonElement>(".toggle")!;
 
@@ -788,8 +819,9 @@ describe("the injected inspector", () => {
         pick: { object: group, instanceId: null, point: new THREE.Vector3(), distance: 0, resolution: null },
       });
 
+      // A group can still move, so its values are watched.
       const summaries = [...shadow().querySelectorAll("summary")].map((summary) => summary.textContent);
-      expect(summaries).toEqual(["Details"]);
+      expect(summaries).toEqual(["Live", "Details"]);
     });
   });
 
@@ -1918,5 +1950,219 @@ describe("discovery", () => {
     discovery.install(); // finds the renderer through R3F, with no hook event
 
     expect(discovery.all()[0].scene()).toBe(scene);
+  });
+});
+
+describe("the Device tab", () => {
+  let canvas: HTMLCanvasElement;
+
+  /** The monitor as the inspector reads it: the computer, the usage, and a way to say they changed. */
+  function fakeMonitor() {
+    const listeners = new Set<() => void>();
+    const monitor = {
+      state: {
+        enabled: true,
+        device: { platform: "win32", cpu: { model: "Test CPU", threads: 4 }, memory: { totalBytes: 8 * 1024 ** 3, freeBytes: 0 }, gpus: [] },
+        gpu: null,
+        gpuConfirmed: false,
+        page: null,
+        usage: null,
+      },
+      usage: { triangles: 100, drawCalls: 1, textureBytes: 0, geometryBytes: 0, largestTexture: null, frameMs: 16 },
+      get slow() {
+        return monitor.usage.frameMs > 33;
+      },
+      onChange: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      /** New measurements. */
+      measured(triangles: number, frameMs = 16) {
+        monitor.usage = { ...monitor.usage, triangles, frameMs };
+        listeners.forEach((listener) => listener());
+      },
+    };
+    return monitor;
+  }
+
+  beforeEach(() => {
+    sessionStorage.clear();
+    delete (globalThis as { __THREE_DEVTOOLS__?: EventTarget }).__THREE_DEVTOOLS__;
+  });
+
+  afterEach(() => {
+    document.querySelector("cts-devtools")?.remove();
+    canvas.remove();
+  });
+
+  function open(monitor: ReturnType<typeof fakeMonitor>) {
+    const discovery = new Discovery(null);
+    discovery.install();
+    canvas = canvasAt(400, 400);
+    const renderer = fakeRenderer(canvas);
+    announce(renderer.renderer);
+    const world = sceneWithBox();
+    renderer.renderer.render(world.scene, world.camera);
+
+    const inspector = new Inspector(discovery, { hotkey: "alt+shift+c", button: true }, null, null, monitor as never);
+    inspector.mount();
+    inspector.setInspecting(true);
+    canvas.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 200, clientY: 200 }));
+    canvas.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
+    shadow().querySelector<HTMLButtonElement>('[data-cts-open-tab="device"]')!.click();
+  }
+
+  it("shows the computer and what the scene uses", () => {
+    open(fakeMonitor());
+
+    const tab = shadow().querySelector('[data-cts-tab="device"]')!;
+    expect(tab.textContent).toContain("Test CPU · 4 threads");
+    expect(tab.textContent).toContain("100");
+  });
+
+  // Measured every second or two. Redrawing the tabs each time moved the button out
+  // from under a click.
+  it("keeps the tab buttons in place while measurements arrive, and marks slow frames", () => {
+    const monitor = fakeMonitor();
+    open(monitor);
+    const button = () => shadow().querySelector('[data-cts-open-tab="device"]');
+    const first = button();
+
+    monitor.measured(200);
+    monitor.measured(300);
+    expect(button()).toBe(first);
+    expect(shadow().querySelector('[data-cts-tab="device"]')!.textContent).toContain("300");
+
+    monitor.measured(300, 80);
+    expect(button()).not.toBe(first);
+    expect(shadow().querySelector("[data-cts-device-dot]")!.getAttribute("data-cts-device-dot")).toBe("slow");
+    expect(shadow().querySelector(".toggle")!.classList.contains("slow-frames")).toBe(true);
+    expect(shadow().querySelector("[data-cts-slow]")).not.toBeNull();
+  });
+});
+describe("every line that uses it, and its values as they change", () => {
+  let canvas: HTMLCanvasElement;
+  let renderer: ReturnType<typeof fakeRenderer>;
+  let world: ReturnType<typeof sceneWithBox>;
+  let inspector: Inspector;
+  let agent: AgentLink;
+  const usagesAnswer = {
+    status: "ready",
+    holders: ["box"],
+    truncated: false,
+    usages: [
+      { file: "src/Scene.tsx", function: "Scene", line: 12, column: 7, code: "<mesh scale={1.5}>", what: "made here", via: "", when: null },
+      { file: "src/spin.ts", function: "spin", line: 4, column: 3, code: "box.rotation.y += 0.01;", what: "changes rotation.y", via: "box", when: "every frame" },
+      { file: "src/spin.ts", function: "reset", line: 9, column: 3, code: "box.visible = false;", what: "sets visible", via: "box", when: "on click" },
+    ],
+  };
+  let requests: unknown[];
+
+  beforeEach(() => {
+    sessionStorage.clear();
+    delete (globalThis as { __THREE_DEVTOOLS__?: EventTarget }).__THREE_DEVTOOLS__;
+    requests = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        requests.push(JSON.parse(init?.body ?? "{}"));
+        return new Response(JSON.stringify(usagesAnswer), { status: 200 });
+      })
+    );
+
+    const discovery = new Discovery(null);
+    discovery.install();
+    canvas = canvasAt(400, 400);
+    renderer = fakeRenderer(canvas);
+    announce(renderer.renderer);
+    world = sceneWithBox();
+    renderer.renderer.render(world.scene, world.camera);
+
+    const listeners = new Map<string, Array<(data: never) => void>>();
+    const hot = {
+      send: () => undefined,
+      on: (event: string, listener: (data: never) => void) => listeners.set(event, [...(listeners.get(event) ?? []), listener]),
+    };
+    agent = new AgentLink(discovery, hot);
+    inspector = new Inspector(discovery, { hotkey: "alt+shift+c", button: true }, hot, agent);
+    inspector.mount();
+    inspector.setInspecting(true);
+    canvas.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 200, clientY: 200 }));
+    canvas.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
+  });
+
+  afterEach(() => {
+    document.querySelector("cts-devtools")?.remove();
+    canvas.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it("asks the dev server for every line using the object, from where it was made", async () => {
+    await vi.waitFor(() => expect(shadow().querySelector('[data-cts-usages="ready"]')).not.toBeNull());
+
+    expect(requests[0]).toMatchObject({ file: "src/Scene.tsx", line: 12, column: 7 });
+    const section = shadow().querySelector('[data-cts-usages="ready"]')!;
+    expect([...section.querySelectorAll(".usage-file")].map((file) => file.textContent)).toEqual(["src/Scene.tsx", "src/spin.ts"]);
+    expect([...section.querySelectorAll(".usage-fn")].map((fn) => fn.textContent)).toEqual(["Scene()", "spin()", "reset()"]);
+    const spin = section.querySelector('[data-cts-usage="src/spin.ts:4"]')!;
+    expect(spin.textContent).toContain("box.rotation.y += 0.01;");
+    expect(spin.textContent).toContain("changes rotation.y");
+    expect(spin.querySelector(".when")!.textContent).toBe("every frame");
+    expect(shadow().textContent).toContain("3 lines · 2 files");
+  });
+
+  it("opens a line in the editor", async () => {
+    await vi.waitFor(() => expect(shadow().querySelector('[data-cts-usage="src/spin.ts:9"]')).not.toBeNull());
+
+    shadow().querySelector<HTMLButtonElement>('[data-cts-usage="src/spin.ts:9"] .line-no')!.click();
+
+    await vi.waitFor(() => expect(requests.at(-1)).toEqual({ file: "src/spin.ts", line: 9, column: 3 }));
+  });
+
+  it("shows a value changing frame by frame, and the line that writes it", async () => {
+    await vi.waitFor(() => expect(shadow().querySelector('[data-cts-usages="ready"]')).not.toBeNull());
+    for (let frame = 0; frame < 6; frame++) {
+      world.box.rotation.y = frame * 0.1;
+      renderer.renderer.render(world.scene, world.camera);
+    }
+
+    await vi.waitFor(() => expect(shadow().querySelector('[data-cts-live-value="rotation.y"]')).not.toBeNull(), { timeout: 2000 });
+    const row = shadow().querySelector('[data-cts-live-value="rotation.y"]')!;
+    expect(row.textContent).toContain("0.5");
+    expect(row.textContent).toContain("0 … 0.5");
+    expect(row.textContent).toContain("written at src/spin.ts:4 in spin · every frame");
+    expect(row.querySelector("svg.spark")).not.toBeNull();
+    expect(shadow().querySelector('[data-cts-live-value="position.x"]')).toBeNull();
+  });
+
+  it("holds still when paused", async () => {
+    for (let frame = 0; frame < 3; frame++) {
+      world.box.position.x = frame;
+      renderer.renderer.render(world.scene, world.camera);
+    }
+    await vi.waitFor(() => expect(shadow().querySelector('[data-cts-action="live-pause"]')).not.toBeNull(), { timeout: 2000 });
+    shadow().querySelector<HTMLButtonElement>('[data-cts-action="live-pause"]')!.click();
+    const held = shadow().querySelector('[data-cts-live]')!.textContent;
+
+    world.box.position.x = 99;
+    renderer.renderer.render(world.scene, world.camera);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+
+    expect(shadow().querySelector('[data-cts-live]')!.textContent).toBe(held);
+    expect(shadow().querySelector('[data-cts-action="live-pause"]')!.textContent).toBe("Resume readout");
+  });
+
+  // What an assistant's sample_values gets back.
+  it("samples the selected object's values for an assistant", async () => {
+    const pending = agent.answer({ kind: "sample_values", seconds: 0.3 }) as Promise<{ status: string; changing: Array<{ name: string }>; frames: number }>;
+    for (let frame = 0; frame < 5; frame++) {
+      world.box.scale.x = 1 + frame;
+      renderer.renderer.render(world.scene, world.camera);
+    }
+    const sample = await pending;
+
+    expect(sample.status).toBe("ready");
+    expect(sample.frames).toBe(5);
+    expect(sample.changing.map((value) => value.name)).toEqual(["scale.x"]);
   });
 });

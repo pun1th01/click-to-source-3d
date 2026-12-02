@@ -7,24 +7,35 @@ import {
   BRIDGE_QUERY_PATH,
   BRIDGE_REPLY_EVENT,
   MCP_SETUP_PATH,
+  USAGES_PATH,
+  type UsagesRequest,
+  DEVICE_PATH,
+  DEVICE_STATE_EVENT,
+  DEVICE_USAGE_EVENT,
   OPEN_IN_EDITOR_PATH,
   READ_FILE_PATH,
   WRITE_FILE_PATH,
 } from "@click-to-source-3d/shared";
 import type { BridgeQuery } from "@click-to-source-3d/shared";
 import launchEditor from "launch-editor";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgentHub } from "./agentHub.js";
+import { DeviceKeeper } from "./deviceKeeper.js";
+import { detectDevice } from "./device.js";
 import { BridgeHub } from "./bridgeHub.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Plugin, ResolvedConfig, UserConfig, UserConfigExport } from "vite";
+import { createFilter, type Plugin, type ResolvedConfig, type UserConfig, type UserConfigExport, type ViteDevServer } from "vite";
 import {
+  BodyTooLargeError,
   checkCaller,
   isLoopbackAddress,
+  makeHostCheck,
+  readBodyText,
+  readProjectFile,
   DEFAULT_ALLOWED_EXTENSIONS,
   handleFileRequest,
   handleOpenRequest,
@@ -34,6 +45,7 @@ import { mcpSetupStatus, turnOnMcp } from "./mcpSetup.js";
 import { announceDevServer } from "./registry.js";
 import { relativeFile, stampSource } from "./stampSource.js";
 import { parseSource } from "./trace/facts.js";
+import { findUsages } from "./trace/usages.js";
 import { isThreeBuild, MAX_MODULE_SIZE, ProjectIndex } from "./trace/project.js";
 
 const TRAILING_SLASHES = new RegExp("/+$");
@@ -67,36 +79,110 @@ const EARLY_HOOK = `(function(){var h=window.__THREE_DEVTOOLS__||(window.__THREE
  */
 const MAY_NEED_TRACING = /\bnew\s+[\w$.]|\.clone\s*\(|\.(load|parse)(Async)?\s*\(|\bimport\b/;
 
-/** Reads a JSON body, runs a handler, and writes the JSON result. */
+/** Writes a JSON reply. */
+function sendJsonReply(response: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  response.statusCode = status;
+  response.setHeader("Content-Type", "application/json; charset=utf-8");
+  response.setHeader("Content-Length", Buffer.byteLength(body));
+  response.end(body);
+}
+
+/**
+ * Reads a JSON object from a POST, runs a handler, and writes the JSON result.
+ *
+ * Anything that isn't a POST of a JSON object is answered here, and so is a
+ * handler that throws. These run outside any request handling of Vite's own, so
+ * an error that escaped would be an unhandled rejection, which stops the dev
+ * server: a POST of `null` used to do exactly that.
+ */
 async function handleBridgePost(
   request: IncomingMessage,
   response: ServerResponse,
-  handler: (body: unknown) => unknown | Promise<unknown>
+  handler: (body: Record<string, unknown>) => unknown | Promise<unknown>
 ): Promise<void> {
-  const chunks: Buffer[] = [];
-
-  for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-
-  let body: unknown = {};
-
   try {
-    body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-  } catch {
-    response.statusCode = 400;
-    response.setHeader("Content-Type", "application/json");
-    response.end(JSON.stringify({ error: "Invalid JSON body" }));
-    return;
+    if (request.method !== "POST") {
+      response.setHeader("Allow", "POST");
+      sendJsonReply(response, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    let body: unknown;
+    try {
+      body = JSON.parse((await readBodyText(request)) || "{}");
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        // The rest of the body was never read, so the connection can't carry another request.
+        response.setHeader("Connection", "close");
+      }
+      sendJsonReply(
+        response,
+        error instanceof BodyTooLargeError ? 413 : 400,
+        { error: error instanceof BodyTooLargeError ? "Request body too large" : "Invalid JSON body" }
+      );
+      return;
+    }
+
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      sendJsonReply(response, 400, { error: "The body must be a JSON object" });
+      return;
+    }
+
+    sendJsonReply(response, 200, await handler(body as Record<string, unknown>));
+  } catch (error) {
+    if (!response.headersSent) {
+      sendJsonReply(response, 500, { error: `Internal error: ${(error as Error)?.message ?? "unknown"}` });
+    }
   }
+}
 
-  const result = await handler(body);
-  const payload = JSON.stringify(result);
+/** A position in a file, as a request names one: 1-based, finite. */
+function positionOf(value: unknown): { file: string; line: number; column?: number } | null {
+  const raw = value as { file?: unknown; line?: unknown; column?: unknown } | null;
+  if (typeof raw?.file !== "string" || raw.file.length === 0 || raw.file.length > 1024) {
+    return null;
+  }
+  if (!Number.isInteger(raw.line) || (raw.line as number) < 1) {
+    return null;
+  }
+  const column = Number.isInteger(raw.column) && (raw.column as number) >= 1 ? (raw.column as number) : undefined;
+  return { file: raw.file, line: raw.line as number, ...(column !== undefined ? { column } : {}) };
+}
 
-  response.statusCode = 200;
-  response.setHeader("Content-Type", "application/json; charset=utf-8");
-  response.setHeader("Content-Length", Buffer.byteLength(payload));
-  response.end(payload);
+/** A request for an object's uses, or null when it isn't one. */
+function usagesRequestOf(body: Record<string, unknown>): UsagesRequest | null {
+  const made = positionOf(body);
+  if (!made) {
+    return null;
+  }
+  const frames = Array.isArray(body.frames)
+    ? (body.frames as unknown[]).slice(0, 32).flatMap((frame) => {
+        const raw = frame as { name?: unknown; calledAt?: unknown } | null;
+        if (typeof raw?.name !== "string") {
+          return [];
+        }
+        const calledAt = positionOf(raw.calledAt);
+        return [{ name: raw.name.slice(0, 200), ...(calledAt ? { calledAt } : {}) }];
+      })
+    : undefined;
+  return { ...made, ...(frames ? { frames } : {}) };
+}
+
+/** A question for a page, as the bridge endpoint accepts it, or null when it isn't one. */
+function bridgeRequestOf(body: Record<string, unknown>): {
+  query: BridgeQuery;
+  pageId?: number;
+  timeoutMs: number;
+} | null {
+  const query = body.query as { kind?: unknown } | null | undefined;
+  if (typeof query !== "object" || query === null || typeof query.kind !== "string") {
+    return null;
+  }
+  const pageId = Number.isInteger(body.pageId) ? (body.pageId as number) : undefined;
+  // A page answers in milliseconds; a caller can't make the server hold a request open for long.
+  const asked = typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? body.timeoutMs : 5000;
+  return { query: query as BridgeQuery, pageId, timeoutMs: Math.min(Math.max(asked, 100), 30_000) };
 }
 
 export type ClickToSourceOptions = {
@@ -139,6 +225,15 @@ export type ClickToSourceOptions = {
    */
   stampSource?: boolean | "always";
   /**
+   * Files to leave exactly as they are: glob patterns relative to the Vite root,
+   * or regular expressions, as Vite's own `createFilter` takes them. Their objects
+   * show no source.
+   *
+   * For code that has to stay as written, such as a function turned into text with
+   * `toString()` and run somewhere else, like an inline worker.
+   */
+  exclude?: string | RegExp | Array<string | RegExp>;
+  /**
    * Serve the read, write and bridge endpoints to callers beyond this
    * machine.
    *
@@ -157,6 +252,14 @@ export type ClickToSourceOptions = {
    * HMR websocket, which is already open, so an idle bridge costs nothing.
    */
   bridge?: boolean;
+  /**
+   * Read this computer's processor, memory and graphics cards, and measure what the
+   * scene uses on it, for the inspector's Device tab and for an AI assistant, which
+   * then knows the machine it is writing the scene for.
+   *
+   * On by default, dev only. `false` turns it off: nothing is read or measured.
+   */
+  device?: boolean;
   /**
    * Inject the inspector into every page the dev server serves: a toggle
    * button on the canvas and a keyboard shortcut that turn on inspect mode,
@@ -189,6 +292,23 @@ function isInstalled(root: string, name: string): boolean {
       return false;
     }
   }
+}
+
+/**
+ * Whether a file is a module the browser has loaded. From Vite 6 that is the client
+ * environment's graph. Vite 5 has one graph for both, where a module only a server
+ * render loaded has a server transform and no client one.
+ */
+function isLoadedByPage(server: ViteDevServer, file: string): boolean {
+  type Node = { transformResult?: unknown; ssrTransformResult?: unknown };
+  type Graph = { getModulesByFile(file: string): Set<Node> | undefined };
+  const client = (server as unknown as { environments?: { client?: { moduleGraph?: Graph } } }).environments?.client
+    ?.moduleGraph;
+  if (client) {
+    return (client.getModulesByFile(file)?.size ?? 0) > 0;
+  }
+  const nodes = (server.moduleGraph as unknown as Graph).getModulesByFile(file);
+  return [...(nodes ?? [])].some((node) => node.transformResult != null || node.ssrTransformResult == null);
 }
 
 /** Reported to the MCP server, which shows it if the two disagree. */
@@ -225,6 +345,8 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
   };
 
   const stamping = options.stampSource ?? true;
+  /** Whether the developer's `exclude` leaves a file to be traced. Set once the root is known. */
+  let traced: (file: string) => boolean = () => true;
   const bridging = options.bridge ?? true;
   const inspector =
     options.inspector === false
@@ -236,6 +358,7 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
   const injecting = inspector !== null || bridging;
   const hub = new BridgeHub();
   const agents = new AgentHub((event, data) => hub.broadcast(event, data));
+  const devices = new DeviceKeeper(options.device !== false, (state) => hub.broadcast(DEVICE_STATE_EVENT, state));
   let warnedAboutOrder = false;
 
   /** Set by each transform: resolving needs a context from Vite, and any of them will do. */
@@ -247,6 +370,36 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
   });
   /** Files a page loads as a classic script, where an `import` would be a syntax error. */
   const classicScripts = new Set<string>();
+  /** Pages the dev server has served, as absolute paths with forward slashes. */
+  const servedPages = new Set<string>();
+
+  /**
+   * Why a file may not be written from the page, or null when it may: only what the
+   * browser has loaded, which is what a scene is made from. Not vite.config.js or any
+   * other file Node runs, and nothing in node_modules.
+   */
+  const writeRefusal = (server: ViteDevServer, absolutePath: string): string | null => {
+    const file = path.resolve(absolutePath).split(path.sep).join("/");
+    // Vite loads a linked file under the path it leads to, and a save names the link.
+    let real = file;
+    try {
+      real = realpathSync(absolutePath).split(path.sep).join("/");
+    } catch {
+      // Missing: the edit itself will say so.
+    }
+    const shown = relativeFile(resolvedConfig.root, file);
+    const notLoaded =
+      `${shown} isn't loaded by the page open in the browser, so it can't be edited from there. ` +
+      "Values can be saved only in the files the running page uses; edit this one in your editor.";
+
+    if (file.includes("/node_modules/") || real.includes("/node_modules/")) {
+      return `${shown} belongs to an installed package, so it can't be edited from the page.`;
+    }
+    if (/\.html?$/i.test(file)) {
+      return servedPages.has(file) || servedPages.has(real) ? null : notLoaded;
+    }
+    return isLoadedByPage(server, file) || isLoadedByPage(server, real) ? null : notLoaded;
+  };
 
   return {
     name: "click-to-source",
@@ -281,6 +434,9 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
     },
     configResolved(config) {
       resolvedConfig = config;
+      if (options.exclude !== undefined) {
+        traced = createFilter(null, options.exclude, { resolve: config.root });
+      }
     },
     transform(code, id, transformOptions) {
       if (!stamping) {
@@ -295,7 +451,7 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
 
       // A dependency's code is the dependency's: its paths would be outside
       // the project and its values nothing a developer edits.
-      if (id.startsWith("\0") || id.includes("/node_modules/")) {
+      if (id.startsWith("\0") || id.includes("/node_modules/") || !traced(file)) {
         return null;
       }
       const isPageScript = PAGE_SCRIPT.test(id);
@@ -410,6 +566,10 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
         // or the bridge, and nothing should reach a visitor.
         if (!context.server || !injecting) {
           return;
+        }
+
+        if (context.filename) {
+          servedPages.add(path.resolve(context.filename).split(path.sep).join("/"));
         }
 
         const folder = path.posix.dirname(context.path);
@@ -550,6 +710,9 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
         return listening;
       };
 
+      // Read in the background; nothing waits for it.
+      devices.start(detectDevice);
+
       if (bridging) {
         server.httpServer?.on("close", () => {
           hub.dispose();
@@ -604,10 +767,12 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
           }
           attached.set(key, { pageId, session, url });
           client.send(AGENT_STATE_EVENT, agents.state());
+          client.send(DEVICE_STATE_EVENT, devices.forPage());
         });
 
-        server.ws.on(BRIDGE_REPLY_EVENT, (data) => {
-          hub.handleReply((data ?? {}) as { requestId?: string; result?: unknown });
+        server.ws.on(BRIDGE_REPLY_EVENT, (data, client) => {
+          const key = ((client as { socket?: object }).socket ?? client) as object;
+          hub.handleReply((data ?? {}) as { requestId?: string; result?: unknown }, key);
         });
 
         // Only from a socket that passed the check above and said hello.
@@ -616,6 +781,13 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
           const page = attached.get(key);
           if (page) {
             agents.setSelection(page, data);
+          }
+        });
+
+        server.ws.on(DEVICE_USAGE_EVENT, (data, client) => {
+          const key = ((client as { socket?: object }).socket ?? client) as object;
+          if (attached.has(key)) {
+            devices.report(data);
           }
         });
       }
@@ -647,6 +819,18 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
         ];
       };
 
+      // The names this server answers to: those in its own URLs, and the host it was
+      // started with.
+      const isAllowedHost = makeHostCheck(
+        resolvedConfig.server.allowedHosts as true | string[] | undefined,
+        () => {
+          const urls = server.resolvedUrls;
+          const names = [...(urls?.local ?? []), ...(urls?.network ?? [])].map((url) => new URL(url).hostname);
+          const host = resolvedConfig.server.host;
+          return typeof host === "string" ? [...names, host] : names;
+        }
+      );
+
       server.middlewares.use((request, response, next) => {
         let pathname: string;
 
@@ -663,10 +847,17 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
         // hand to any page that happens to be open — or, under `vite --host`,
         // to the network. Checked before `bridging` is consulted, so a
         // disallowed caller cannot even learn whether the bridge is enabled.
-        if (pathname === BRIDGE_QUERY_PATH || pathname === AGENT_REPORT_PATH || pathname === MCP_SETUP_PATH) {
+        if (
+          pathname === BRIDGE_QUERY_PATH ||
+          pathname === AGENT_REPORT_PATH ||
+          pathname === MCP_SETUP_PATH ||
+          pathname === DEVICE_PATH ||
+          pathname === USAGES_PATH
+        ) {
           const refusal = checkCaller(request, {
             allowedOrigins: serverOrigins(),
             allowRemote: requestOptions.allowRemote,
+            isAllowedHost,
           });
 
           if (refusal) {
@@ -688,16 +879,41 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
           if (!bridging) {
             send(404, { error: "The scene bridge is off, so an assistant couldn't see the page anyway." });
           } else if (request.method === "GET") {
-            send(200, mcpSetupStatus(resolvedConfig.root));
+            send(200, mcpSetupStatus(resolvedConfig.root, PLUGIN_VERSION));
           } else if (request.method === "POST") {
             try {
-              send(200, turnOnMcp(resolvedConfig.root));
+              send(200, turnOnMcp(resolvedConfig.root, process.platform, PLUGIN_VERSION));
             } catch (error) {
               send(500, { error: `Could not write the config: ${(error as Error).message}` });
             }
           } else {
             response.setHeader("Allow", "GET, POST");
             send(405, { error: "Method not allowed" });
+          }
+          return;
+        }
+
+        // Every line that uses an object, for the panel and the MCP server. Reads
+        // only what the read endpoint would, and writes nothing.
+        if (pathname === USAGES_PATH) {
+          void handleBridgePost(request, response, async (body) => {
+            const asked = usagesRequestOf(body);
+            if (!asked) {
+              return { status: "not_found", reason: "Expected { file, line, column?, frames? }." };
+            }
+            const options = { allowedExtensions: requestOptions.allowedExtensions, allowedRoots: resolvedConfig.server.fs.allow };
+            return findUsages(asked, (file) => readProjectFile(resolvedConfig.root, file, options), resolvedConfig.root);
+          });
+          return;
+        }
+
+        // The computer and what the scene uses on it: for the MCP server.
+        if (pathname === DEVICE_PATH) {
+          if (request.method !== "GET") {
+            response.setHeader("Allow", "GET");
+            sendJsonReply(response, 405, { error: "Method not allowed" });
+          } else {
+            sendJsonReply(response, 200, devices.state());
           }
           return;
         }
@@ -723,17 +939,16 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
               };
             }
 
-            const { query, pageId, timeoutMs } = body as {
-              query: BridgeQuery;
-              pageId?: number;
-              timeoutMs?: number;
-            };
+            const asked = bridgeRequestOf(body);
+            if (!asked) {
+              return { status: "invalid", reason: "Expected { query: { kind, ... } }." };
+            }
 
-            if (query?.kind === "get_selection") {
+            if (asked.query.kind === "get_selection") {
               return agents.selectionOutcome(hub.sessions());
             }
 
-            return hub.query(query, { pageId, timeoutMs });
+            return hub.query(asked.query, { pageId: asked.pageId, timeoutMs: asked.timeoutMs });
           });
           return;
         }
@@ -743,7 +958,9 @@ export function clickToSource(options: ClickToSourceOptions = {}): Plugin {
         const fileOptions = (): FileRequestOptions => ({
           ...requestOptions,
           allowedOrigins: serverOrigins(),
+          isAllowedHost,
           allowedRoots: resolvedConfig.server.fs.allow,
+          canWrite: (absolutePath) => writeRefusal(server, absolutePath),
         });
 
         if (pathname === READ_FILE_PATH) {

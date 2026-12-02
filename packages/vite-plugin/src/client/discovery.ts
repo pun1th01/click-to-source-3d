@@ -1,5 +1,6 @@
 import type * as THREE from "three";
 import { attachHighlight, HighlightLayer } from "@click-to-source-3d/core/devtools";
+import { freezer } from "./freeze.js";
 
 /** The part of R3F's root store the inspector reads. */
 type R3FState = {
@@ -11,6 +12,26 @@ type R3FState = {
 
 /** R3F's `_roots`: canvas to root, each with its zustand store. */
 export type R3FRoots = Map<unknown, { store: { getState(): R3FState } }> | null;
+
+/**
+ * What runs after each of the app's frames, inside its own render call. Each part is
+ * kept apart and its failure swallowed: whatever the scene holds, the inspector must
+ * never be why the app's render throws.
+ */
+function afterFrame(view: View, listeners: Set<(view: View) => void>): void {
+  try {
+    view.frameFinished();
+  } catch {
+    // A capture waiting for the frame tries again on the next.
+  }
+  for (const listener of listeners) {
+    try {
+      listener(view);
+    } catch {
+      // One listener's trouble is its own.
+    }
+  }
+}
 
 /** How long a scene counts as currently drawn after its last frame. */
 const RECENT_MS = 1000;
@@ -99,6 +120,11 @@ export class View {
    * once more, if no frame has arrived in the meantime.
    */
   redraw(): void {
+    // Frozen, the app draws nothing, so the scene is drawn as it stands: an outline still shows.
+    if (freezer.frozen) {
+      setTimeout(() => this.drawNow(), 0);
+      return;
+    }
     const state = this.r3f();
     if (state) {
       state.invalidate();
@@ -214,8 +240,9 @@ export class Discovery {
   }
 
   /** Called after every frame any view draws, so a listener has to be cheap. */
-  onFrame(listener: (view: View) => void): void {
+  onFrame(listener: (view: View) => void): () => void {
     this.frameListeners.add(listener);
+    return () => this.frameListeners.delete(listener);
   }
 
   private add(renderer: THREE.WebGLRenderer): void {
@@ -239,10 +266,7 @@ export class Discovery {
     renderer.render = function (this: THREE.WebGLRenderer, scene, camera) {
       view.frame(scene, camera);
       const result = render.call(this, scene, camera);
-      view.frameFinished();
-      for (const listener of frameListeners) {
-        listener(view);
-      }
+      afterFrame(view, frameListeners);
       return result;
     } as typeof renderer.render;
 
@@ -254,10 +278,7 @@ export class Discovery {
       asyncRenderer.renderAsync = async function (this: THREE.WebGLRenderer, scene, camera) {
         view.frame(scene, camera);
         const result = await renderAsync.call(this, scene, camera);
-        view.frameFinished();
-        for (const listener of frameListeners) {
-          listener(view);
-        }
+        afterFrame(view, frameListeners);
         return result;
       };
     }

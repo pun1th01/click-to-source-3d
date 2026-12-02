@@ -16,6 +16,11 @@ let server: ViteDevServer;
 let baseUrl: string;
 let fixtureDirectory: string;
 
+/** What a browser does by opening a page that uses the file: Vite transforms it for the client. */
+async function loadInPage(on: ViteDevServer, absolutePath: string) {
+  await on.transformRequest(`/@fs/${absolutePath.split(path.sep).join("/")}`);
+}
+
 async function postJson(endpoint: string, body: unknown) {
   const response = await fetch(`${baseUrl}${endpoint}`, {
     method: "POST",
@@ -74,6 +79,8 @@ describe("writing several values at once", () => {
   it("changes every value, in any order, across files", async () => {
     await fs.writeFile(path.join(directory, "a.js"), "export const p = [1, 2, 3];\n");
     await fs.writeFile(path.join(directory, "b.js"), "export const q = 4;\n");
+    await loadInPage(server, path.join(directory, "a.js"));
+    await loadInPage(server, path.join(directory, "b.js"));
 
     const result = await write([
       edit("a.js", 1, 19, "1", 100),
@@ -90,6 +97,8 @@ describe("writing several values at once", () => {
   it("changes nothing if any one is refused", async () => {
     await fs.writeFile(path.join(directory, "a.js"), "export const n = 1;\n");
     await fs.writeFile(path.join(directory, "b.js"), "export const n = 2;\n");
+    await loadInPage(server, path.join(directory, "a.js"));
+    await loadInPage(server, path.join(directory, "b.js"));
 
     const result = await write([
       edit("a.js", 1, 18, "1", 100),
@@ -104,6 +113,7 @@ describe("writing several values at once", () => {
 
   it("refuses a file outside the project, writing nothing else", async () => {
     await fs.writeFile(path.join(directory, "a.js"), "export const n = 1;\n");
+    await loadInPage(server, path.join(directory, "a.js"));
 
     const result = await write([
       edit("a.js", 1, 18, "1", 100),
@@ -112,6 +122,50 @@ describe("writing several values at once", () => {
 
     expect(result.status).toBe(400);
     expect(await read("a.js")).toBe("export const n = 1;\n");
+  });
+
+  // Only what a page has loaded: vite.config.js, scripts and installed packages are run
+  // by Node, and a value changed there could change what Node runs.
+  it("refuses a file no page has loaded, writing nothing else", async () => {
+    await fs.writeFile(path.join(directory, "a.js"), "export const n = 1;\n");
+    await fs.writeFile(path.join(directory, "vite.config.js"), "export const n = 1;\n");
+    await loadInPage(server, path.join(directory, "a.js"));
+
+    const result = await write([edit("a.js", 1, 18, "1", 100), edit("vite.config.js", 1, 18, "1", 100)]);
+
+    expect(result.status).toBe(403);
+    expect(result.body.code).toBe("NOT_WRITABLE");
+    expect(result.body.error).toContain("isn't loaded by the page");
+    expect(await read("a.js")).toBe("export const n = 1;\n");
+    expect(await read("vite.config.js")).toBe("export const n = 1;\n");
+  });
+
+  // Renaming over a link replaced it with a copy, and the file it named never changed.
+  it.skipIf(process.platform === "win32")("saves through a link to the file it names, keeping the link", async () => {
+    await fs.writeFile(path.join(directory, "real.js"), "export const n = 1;\n", { mode: 0o640 });
+    await fs.rm(path.join(directory, "link.js"), { force: true });
+    await fs.symlink(path.join(directory, "real.js"), path.join(directory, "link.js"));
+    await loadInPage(server, path.join(directory, "link.js"));
+
+    const result = await write([edit("link.js", 1, 18, "1", 100)]);
+
+    expect(result.status).toBe(200);
+    expect(await read("real.js")).toBe("export const n = 100;\n");
+    expect((await fs.lstat(path.join(directory, "link.js"))).isSymbolicLink()).toBe(true);
+    expect((await fs.stat(path.join(directory, "real.js"))).mode & 0o777).toBe(0o640);
+  });
+
+  it("refuses a file in node_modules, even one the page loaded", async () => {
+    const dependency = path.join(directory, "node_modules", "dep");
+    await fs.mkdir(dependency, { recursive: true });
+    await fs.writeFile(path.join(dependency, "index.js"), "export const n = 1;\n");
+    await loadInPage(server, path.join(dependency, "index.js"));
+
+    const result = await write([edit("node_modules/dep/index.js", 1, 18, "1", 100)]);
+
+    expect(result.status).toBe(403);
+    expect(result.body.error).toContain("installed package");
+    expect(await read("node_modules/dep/index.js")).toBe("export const n = 1;\n");
   });
 
   it("refuses a file type it doesn't edit", async () => {
@@ -213,6 +267,16 @@ describe("which modules are recorded", () => {
     expect(jsx?.code).toContain("__ctsStamps");
     expect(jsx?.code).not.toContain("virtual:click-to-source");
     expect(jsx?.code).not.toContain("__ctsNew");
+  });
+
+  it("leaves the files in `exclude` exactly as they are", async () => {
+    // A real absolute path, as Vite gives: on Windows, /app is C:/app.
+    const app = path.resolve("/app").split(path.sep).join("/");
+    const plugin = transformer({ root: app } as object, { exclude: ["src/workers/**", /legacy/] });
+
+    expect(await plugin(CODE, `${app}/src/workers/inline.js`)).toBeNull();
+    expect(await plugin(CODE, `${app}/src/legacy.js`)).toBeNull();
+    expect(((await plugin(CODE, `${app}/src/a.js`)) as { code: string }).code).toContain("__ctsNew(");
   });
 
   it("does nothing when stamping is off, or there's no inspector to read it", async () => {
@@ -375,6 +439,106 @@ describe("which modules are recorded", () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("no JSX found");
   });
+});
+
+// These run outside Vite's own request handling, where an error that escaped would
+// stop the dev server: a POST of `null` to the bridge used to do exactly that.
+describe("the bridge endpoint takes what it is sent calmly", () => {
+  let bridgeServer: ViteDevServer;
+  let url: string;
+
+  beforeAll(async () => {
+    bridgeServer = await createServer({
+      appType: "custom",
+      configFile: false,
+      logLevel: "silent",
+      root: pluginRoot,
+      plugins: [clickToSource()],
+      server: { host: "127.0.0.1", port: 0, strictPort: true },
+      optimizeDeps: { noDiscovery: true },
+    });
+    await bridgeServer.listen();
+    url = `http://127.0.0.1:${(bridgeServer.httpServer!.address() as { port: number }).port}`;
+  });
+
+  afterAll(async () => {
+    await bridgeServer?.close();
+  });
+
+  const send = async (method: string, path: string, body?: string) => {
+    const response = await fetch(`${url}${path}`, {
+      method,
+      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      body,
+    });
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+
+  it.each(["null", "[]", "5", '"text"', "{ nope"])("refuses %s as a body", async (body) => {
+    expect((await send("POST", "/__cts/bridge/query", body)).status).toBe(400);
+    expect((await send("POST", "/__cts/agent/report", body)).status).toBe(400);
+  });
+
+  it("says what a question should look like", async () => {
+    expect((await send("POST", "/__cts/bridge/query", JSON.stringify({ query: 5 }))).body).toMatchObject({
+      status: "invalid",
+    });
+  });
+
+  it("only takes a POST", async () => {
+    const result = await send("GET", "/__cts/bridge/query");
+    expect(result.status).toBe(405);
+  });
+
+  it("refuses a body too large to be a question", async () => {
+    const result = await send("POST", "/__cts/bridge/query", JSON.stringify({ padding: "x".repeat(1.5 * 1024 * 1024) }));
+    expect(result.status).toBe(413);
+  });
+
+  it("is still running after all of that", async () => {
+    expect((await send("POST", "/__cts/bridge/query", JSON.stringify({ query: { kind: "list_scene_provenance" } }))).body).toEqual({
+      status: "disconnected",
+    });
+  });
+
+  it("finds every line that uses an object, reading only what may be read", async () => {
+    const directory = await fs.mkdtemp(path.join(pluginRoot, ".cts-usages-fixture-"));
+    const relative = path.basename(directory);
+    try {
+      await fs.writeFile(
+        path.join(directory, "main.js"),
+        "const cube = new THREE.Mesh();\nfunction animate() {\n  cube.rotation.y += 0.01;\n}\nrenderer.setAnimationLoop(animate);\n"
+      );
+
+      const found = await send("POST", "/__cts/usages", JSON.stringify({ file: `${relative}/main.js`, line: 1, column: 14 }));
+      expect(found.body).toMatchObject({ status: "ready", holders: ["cube"] });
+      expect((found.body.usages as Array<{ line: number; what: string; when: string | null }>)[1]).toMatchObject({
+        line: 3,
+        what: "changes rotation.y",
+        when: "every frame",
+      });
+
+      // Nothing outside the project, and no file the read endpoint wouldn't give.
+      expect((await send("POST", "/__cts/usages", JSON.stringify({ file: "../../outside.js", line: 1 }))).body).toMatchObject({ status: "not_found" });
+      expect((await send("POST", "/__cts/usages", JSON.stringify({ file: ".env", line: 1 }))).body).toMatchObject({ status: "not_found" });
+      expect((await send("POST", "/__cts/usages", JSON.stringify({ file: 5, line: "x" }))).body).toMatchObject({ status: "not_found" });
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  // The device is read in the background when the dev server starts.
+  it("answers with this computer, to a GET", async () => {
+    await expect
+      .poll(async () => (await send("GET", "/__cts/device")).body.device, { timeout: 10_000 })
+      .toMatchObject({ cpu: { threads: expect.any(Number) } });
+
+    const state = (await send("GET", "/__cts/device")).body as { enabled: boolean; device: { cpu: { threads: number } }; usage: unknown };
+    expect(state.enabled).toBe(true);
+    expect(state.device.cpu.threads).toBeGreaterThan(0);
+    expect(state.usage).toBeNull();
+    expect((await send("POST", "/__cts/device", "{}")).status).toBe(405);
+  }, 20_000);
 });
 
 describe("files coming and going while the dev server runs", () => {
@@ -574,6 +738,7 @@ const cyan = <mesh color="cyan" />;
     );
 
     await fs.writeFile(path.join(pluginRoot, fixtureFile), content, "utf8");
+    await loadInPage(server, path.join(pluginRoot, fixtureFile));
 
     const writeResult = await postJson(WRITE_FILE_PATH, {
       file: fixtureFile,
@@ -603,6 +768,7 @@ const cyan = <mesh color="cyan" />;
       `const pink = <mesh color="hotpink" />;\n// saved in the editor after the panel read the file\n`,
       "utf8"
     );
+    await loadInPage(server, path.join(pluginRoot, fixtureFile));
 
     const writeResult = await postJson(WRITE_FILE_PATH, {
       file: fixtureFile,
@@ -685,6 +851,12 @@ describe("a monorepo workspace", () => {
       path.join(workspace, "packages", "ui", "src", "Rock.tsx"),
       "export const Rock = () => <mesh scale={1} />;\n"
     );
+    // So the page can load the component, as an app with React installed would.
+    const react = path.join(workspace, "node_modules", "react");
+    await fs.mkdir(react, { recursive: true });
+    await fs.writeFile(path.join(react, "package.json"), JSON.stringify({ name: "react", version: "19.0.0" }));
+    await fs.writeFile(path.join(react, "jsx-dev-runtime.js"), "export const jsxDEV = () => null; export const Fragment = 0;\n");
+    await fs.writeFile(path.join(react, "jsx-runtime.js"), "export const jsx = () => null; export const jsxs = jsx; export const Fragment = 0;\n");
 
     workspaceServer = await createServer({
       appType: "custom",
@@ -693,6 +865,8 @@ describe("a monorepo workspace", () => {
       root: path.join(workspace, "apps", "web"),
       plugins: [clickToSource()],
       server: { host: "127.0.0.1", port: 0, strictPort: true },
+      // Nothing to pre-bundle here, and closing the server would wait for it.
+      optimizeDeps: { noDiscovery: true },
     });
     await workspaceServer.listen();
 
@@ -715,6 +889,7 @@ describe("a monorepo workspace", () => {
 
     expect(read.status).toBe(200);
     expect(read.body.content).toContain("scale={1}");
+    await loadInPage(workspaceServer, path.join(workspace, "packages", "ui", "src", "Rock.tsx"));
 
     const write = await post(WRITE_FILE_PATH, {
       file: rockFile,

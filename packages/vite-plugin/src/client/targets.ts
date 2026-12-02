@@ -6,6 +6,7 @@ import type {
   SourceFunction,
   SourceStamp,
 } from "@click-to-source-3d/shared";
+import { sceneText } from "@click-to-source-3d/shared";
 import { getInstanceRecord, resolveSourceRef } from "@click-to-source-3d/core";
 import {
   describeMesh,
@@ -206,7 +207,7 @@ const round = (values: ArrayLike<number>): number[] =>
 function parentsOf(object: THREE.Object3D): string[] {
   const parents: string[] = [];
   for (let current = object.parent; current && parents.length < 6; current = current.parent) {
-    parents.push(current.name ? `${kindOf(current)} "${current.name}"` : kindOf(current));
+    parents.push(current.name ? `${kindOf(current)} "${sceneText(current.name)}"` : kindOf(current));
   }
   return parents;
 }
@@ -279,7 +280,7 @@ export function modelPathOf(target: Target): string | null {
   }
   const names: string[] = [];
   for (let current: THREE.Object3D | null = object; current && current !== resolved; current = current.parent) {
-    names.unshift(current.name || kindOf(current));
+    names.unshift(current.name ? sceneText(current.name) : kindOf(current));
   }
   return names.join(" › ");
 }
@@ -296,7 +297,7 @@ export function describeTarget(target: Target): PointedObject {
 
   return {
     kind: kindOf(object),
-    name: object.name || null,
+    name: object.name ? sceneText(object.name) : null,
     instanceId,
     source: ref
       ? {
@@ -328,7 +329,7 @@ export function labelOf(target: Target): { what: string; where: string | null } 
   const { object, instanceId, resolution } = target.pick;
   const ref = resolution?.sourceRef;
   return {
-    what: `${kindOf(object)}${instanceId !== null ? ` #${instanceId}` : ""}${object.name ? ` "${object.name}"` : ""}`,
+    what: `${kindOf(object)}${instanceId !== null ? ` #${instanceId}` : ""}${object.name ? ` "${sceneText(object.name)}"` : ""}`,
     where: ref ? `${ref.file}:${ref.line}` : null,
   };
 }

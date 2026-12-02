@@ -5,6 +5,8 @@ import {
   type HotChannel,
 } from "@click-to-source-3d/core/devtools";
 import { AgentLink } from "./agentLink.js";
+import { SceneMonitor } from "./sceneMonitor.js";
+import { freezer } from "./freeze.js";
 import { Discovery, type R3FRoots } from "./discovery.js";
 import { Inspector } from "./inspector.js";
 
@@ -57,6 +59,9 @@ export function startDevtools(setup: {
 
   const { options } = setup;
   const hot = setup.hot ?? null;
+  // Before the app's own code asks for its first frame, so Freeze can hold them all.
+  freezer.install();
+
   const discovery = new Discovery(setup.r3fRoots ?? null);
   discovery.install();
 
@@ -67,9 +72,12 @@ export function startDevtools(setup: {
     connectBridgeOverHot(hot, agent.answer);
   }
 
+  // Measures the scene, for the Device tab and an assistant, who also hears the computer's specs.
+  const monitor = options.bridge && hot ? new SceneMonitor(discovery, hot) : null;
+
   let inspector: Inspector | null = null;
   if (options.inspector) {
-    inspector = new Inspector(discovery, { hotkey: options.hotkey, button: options.button }, hot, agent);
+    inspector = new Inspector(discovery, { hotkey: options.hotkey, button: options.button }, hot, agent, monitor);
     const mount = () => inspector!.mount();
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", mount, { once: true });

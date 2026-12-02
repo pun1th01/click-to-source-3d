@@ -220,6 +220,9 @@ export class AgentLink {
 
   // ── Answering the bridge ──────────────────────────────────────────────────
 
+  /** Answers queries this doesn't know, such as the inspector's own. */
+  extraAnswer: ((query: BridgeQuery) => unknown) | null = null;
+
   /** Queries that need the screen rather than only the scene. */
   answer = (query: BridgeQuery): unknown => {
     if (query.kind === "highlight_objects") {
@@ -235,7 +238,7 @@ export class AgentLink {
       return captureView(view, { maxSize }).then((capture) => ({ status: "ready", ...capture }));
     }
 
-    return undefined;
+    return this.extraAnswer?.(query);
   };
 
   /** For tests and debugging: what is outlined in the assistant's colour. */

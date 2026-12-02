@@ -270,6 +270,53 @@ export class PreviewSession {
     return this.untouched;
   }
 
+  /**
+   * The geometry an object's `args` build, for working out what a value costs: its
+   * type, how many copies an InstancedMesh draws, and whether something bends it.
+   * Null when its values can't be previewed, since then they can't be costed either.
+   */
+  geometryOf(): { type: string; instances: number; bent: boolean } | null {
+    const mesh = this.object as THREE.Mesh;
+    const geometry = (this.geometry?.original ?? mesh.geometry) as
+      | (THREE.BufferGeometry & { parameters?: Record<string, unknown> })
+      | undefined;
+    if (!geometry?.parameters || !this.isUntouched(geometry)) {
+      return null;
+    }
+    const instanced = mesh as unknown as THREE.InstancedMesh;
+    const materials = ([] as THREE.Material[]).concat(mesh.material ?? []);
+    return {
+      type: geometry.type,
+      instances: instanced.isInstancedMesh ? instanced.count : 1,
+      bent: materials.some((material) => !!(material as THREE.MeshStandardMaterial).displacementMap),
+    };
+  }
+
+  /**
+   * The triangles the geometry would have with one of its `args` changed, from a
+   * copy built and thrown away. The scene isn't touched.
+   */
+  trianglesWith(index: number, value: number): number | null {
+    const mesh = this.object as THREE.Mesh;
+    const geometry = (this.geometry?.original ?? mesh.geometry) as
+      | (THREE.BufferGeometry & { parameters?: Record<string, unknown> })
+      | undefined;
+    if (!geometry?.parameters) {
+      return null;
+    }
+    const values = [...(this.geometry?.values ?? Object.values(geometry.parameters))];
+    values[index] = value;
+    try {
+      const make = geometry.constructor as new (...args: unknown[]) => THREE.BufferGeometry;
+      const copy = new make(...values);
+      const count = copy.index?.count ?? copy.getAttribute("position")?.count ?? 0;
+      copy.dispose();
+      return Math.floor(count / 3);
+    } catch {
+      return null;
+    }
+  }
+
   /** Puts everything back as it was. */
   restore(): void {
     for (const preview of this.touched) {

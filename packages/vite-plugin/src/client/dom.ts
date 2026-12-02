@@ -70,4 +70,10 @@ export const ICONS = {
   pin: ["M9 3h6", "M10 3v6l-3 4h10l-3-4V3", "M12 13v8"],
   report: ["M8 4h8v3H8z", "M8 5H5v16h14V5h-3", "M9 12h6", "M9 16h6"],
   camera: ["M4 8h4l2-3h4l2 3h4v11H4z", "M12 10.5a3 3 0 1 0 0.01 0"],
+  pause: ["M9 5v14", "M15 5v14"],
+  play: ["M8 5l11 7-11 7z"],
+  step: ["M6 6l8 6-8 6z", "M18 6v12"],
+  frameBack: ["M18 6l-8 6 8 6z", "M6 6v12"],
+  back: ["M11 6l-7 6 7 6z", "M20 6l-7 6 7 6z"],
+  forward: ["M4 6l7 6-7 6z", "M13 6l7 6-7 6z"],
 };

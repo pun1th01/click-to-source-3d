@@ -1,7 +1,13 @@
 import * as THREE from "three";
 import {
   OPEN_IN_EDITOR_PATH,
+  USAGES_PATH,
   type AgentActivity,
+  type BridgeQuery,
+  type LiveSample,
+  type ObjectUsage,
+  type UsagesAnswer,
+  type UsagesRequest,
   type ObjectCost,
   type SourceFunction,
   type SourceNumbers,
@@ -21,6 +27,12 @@ import {
   type Pick,
 } from "@click-to-source-3d/core/devtools";
 import { agentStatusText, agentTab } from "./agentTab.js";
+import type { SceneMonitor } from "./sceneMonitor.js";
+import { deviceTab } from "./deviceTab.js";
+import { screenDiameter } from "./perf.js";
+import { LiveWatch, sparkline, valueText, writesValue } from "./live.js";
+import { cancelNativeFrame, freezer, nativeFrame } from "./freeze.js";
+import { Player } from "./player.js";
 import type { AgentLink } from "./agentLink.js";
 import { blobOf, captureView } from "./capture.js";
 import { compareTab } from "./compareTab.js";
@@ -56,7 +68,7 @@ export type InspectorOptions = {
   button: boolean;
 };
 
-type Tab = "inspect" | "compare" | "agent";
+type Tab = "inspect" | "compare" | "agent" | "device";
 
 /** A target kept across updates, with what it takes to find it again. */
 type Held = Target & { address: Address | null };
@@ -173,6 +185,9 @@ export class Inspector {
   private readonly toggle: HTMLButtonElement;
   private readonly pointer: HTMLButtonElement;
   private readonly pointerCount: HTMLSpanElement;
+  /** Play and pause the whole scene, like a video, and step it a frame at a time. */
+  /** Pause, play, step and seek the scene, like a video, on the canvas. */
+  private readonly player: Player;
   private readonly tip: HTMLDivElement;
   private panel: HTMLElement | null = null;
   private tabsRow: HTMLElement | null = null;
@@ -196,7 +211,16 @@ export class Inspector {
   private restoring = false;
   private differencesOnly = false;
   /** What a person looks at first stays open until they say otherwise. */
-  private readonly openSections = new Set<string>(["called", "uses"]);
+  private readonly openSections = new Set<string>(["called", "uses", "lines", "live"]);
+  /** Every line using an object, by what was asked: worked out once until a file changes. */
+  private readonly usagesCache = new Map<string, Promise<UsagesAnswer>>();
+  /** The lines shown for the selected object, for linking a changing value to what writes it. */
+  private usagesShown: UsagesAnswer | null = null;
+  /** The selected object's values, frame by frame. */
+  private live: LiveWatch | null = null;
+  private livePaused = false;
+  private liveElement: HTMLElement | null = null;
+  private liveHeadline: HTMLElement | null = null;
   private status: { kind: "ok" | "error"; text: string } | null = null;
   private downAt: { x: number; y: number } | null = null;
   private pendingHover: { view: View; x: number; y: number } | null = null;
@@ -210,7 +234,8 @@ export class Inspector {
     private readonly discovery: Discovery,
     private readonly options: InspectorOptions,
     private readonly hot: HotChannel | null,
-    private readonly agent: AgentLink | null = null
+    private readonly agent: AgentLink | null = null,
+    private readonly monitor: SceneMonitor | null = null
   ) {
     this.hotkey = parseHotkey(options.hotkey);
 
@@ -218,6 +243,7 @@ export class Inspector {
       status: (kind, text) => this.setStatus(kind, text),
       redraw: () => this.selection?.view.redraw(),
       changed: () => this.showUnsaved(),
+      perf: () => this.perfContext(),
     });
 
     this.host = document.createElement("cts-devtools");
@@ -259,7 +285,13 @@ export class Inspector {
 
     this.tip = h("div", { class: "tip" });
     this.tip.hidden = true;
-    this.root.append(this.toggle, this.pointer, this.tip);
+    this.player = new Player(discovery, () => {
+      // A replayed frame: the panel's numbers are of what is on screen now.
+      this.renderLive(true);
+    });
+    this.player.element.hidden = true;
+
+    this.root.append(this.toggle, this.pointer, this.player.element, this.tip);
 
     // Keys typed into the panel are the panel's. An application listening on
     // window — OrbitControls' arrow keys, a game's WASD — must not also act
@@ -288,8 +320,28 @@ export class Inspector {
 
     // After Save, Vite updates the module and R3F re-applies the new stamp to
     // the same object. Re-read it then, so positions and values stay current.
-    this.hot?.on("vite:afterUpdate", (() => this.refreshSoon()) as (data: never) => void);
+    this.hot?.on("vite:afterUpdate", (() => {
+      // A file changed: the lines that use an object may have too.
+      this.usagesCache.clear();
+      this.refreshSoon();
+    }) as (data: never) => void);
+    this.discovery.onFrame((view) => {
+      // Only the app's own frames: not a replayed one, nor a redraw while paused.
+      if (this.live && !this.livePaused && freezer.running && this.panelOpen && this.selection?.view === view) {
+        this.live.sample();
+      }
+    });
+    setInterval(() => this.renderLive(), 250);
+    freezer.onChange(() => {
+      this.toggle.classList.toggle("frozen", freezer.frozen);
+      this.place();
+      this.renderLive(true);
+    });
+    if (this.agent) {
+      this.agent.extraAnswer = (query) => (query.kind === "sample_values" ? this.sampleValues(query) : undefined);
+    }
     this.agent?.onChange(() => this.onAgentChange());
+    this.monitor?.onChange(() => this.onDeviceChange());
 
     this.restore();
   }
@@ -362,6 +414,8 @@ export class Inspector {
     if (!view || !this.options.button) {
       this.toggle.hidden = true;
       this.pointer.hidden = true;
+      this.player.element.hidden = true;
+      this.root.style.removeProperty("--panel-bottom");
       return;
     }
 
@@ -379,6 +433,28 @@ export class Inspector {
     this.pointer.style.left = `${Math.max(rect.left + inset, x - size - 8)}px`;
     this.pointer.style.top = `${y}px`;
     this.pointer.hidden = !this.agent || (!this.agent.connected && this.pointing.length === 0);
+
+    // Then, leftwards: the player. A pause button while the scene plays; paused, a bar
+    // like a video's, as wide as the canvas allows.
+    const player = this.player.element;
+    player.hidden = !freezer.available;
+    if (freezer.available) {
+      const right = (this.pointer.hidden ? x : x - size - 8) - 8;
+      const room = Math.max(size, right - (rect.left + inset));
+      player.style.right = `${window.innerWidth - right}px`;
+      player.style.left = "";
+      player.style.top = `${y}px`;
+      player.style.width = freezer.frozen ? `${Math.min(440, room)}px` : "";
+    }
+
+    // The panel ends above these buttons when they sit under it, so its values and the
+    // player can both be seen and used. The widest panel (Compare) is 460 px.
+    const under = x + size > window.innerWidth - 14 - 460;
+    if (under) {
+      this.root.style.setProperty("--panel-bottom", `${Math.max(14, window.innerHeight - y + 10)}px`);
+    } else {
+      this.root.style.removeProperty("--panel-bottom");
+    }
   };
 
   private showPointerState(): void {
@@ -399,6 +475,13 @@ export class Inspector {
       event.preventDefault();
       event.stopPropagation();
       this.setInspecting(!this.inspecting);
+      return;
+    }
+
+    // Paused, keys move through time as in a video player: ← → two seconds, , . a frame, K or Space plays.
+    if (!this.inspecting && this.player.key(event)) {
+      event.preventDefault();
+      event.stopPropagation();
       return;
     }
 
@@ -425,7 +508,7 @@ export class Inspector {
     this.pendingHover = { view, x: event.clientX, y: event.clientY };
     if (!this.hoverFrame) {
       // One raycast per frame, however fast the pointer moves.
-      this.hoverFrame = requestAnimationFrame(() => {
+      this.hoverFrame = nativeFrame(() => {
         this.hoverFrame = 0;
         const pending = this.pendingHover;
         if (pending && this.inspecting) {
@@ -534,6 +617,14 @@ export class Inspector {
   }
 
   private clearHover(): void {
+    // A hover still waiting for its frame would put the outline back: leaving the canvas
+    // for the panel in the same frame lit the mesh at the canvas edge, and it stayed lit
+    // while the pointer rested on the panel.
+    this.pendingHover = null;
+    if (this.hoverFrame) {
+      cancelNativeFrame(this.hoverFrame);
+      this.hoverFrame = 0;
+    }
     this.tip.hidden = true;
     for (const view of this.discovery.all()) {
       if (view.layer.get("hover")) {
@@ -579,6 +670,11 @@ export class Inspector {
   }
 
   private closePanel(): void {
+    // A paused scene stays paused: the player on the canvas plays it again. Without
+    // that button, the only way back is in the panel, so closing it plays the scene.
+    if (!this.options.button) {
+      this.player.play();
+    }
     this.panelOpen = false;
     this.tab = "inspect";
     this.select(null);
@@ -660,6 +756,57 @@ export class Inspector {
     this.place();
   }
 
+  /** Whether frames are slow on this computer now: for the tab's dot and the canvas button. */
+  private deviceLevel(): "slow" | "ok" {
+    return this.monitor?.slow ? "slow" : "ok";
+  }
+
+  /** The level the tab's dot shows, so the tabs are redrawn only when it changes. */
+  private shownDeviceLevel: "slow" | "ok" | null = null;
+
+  /**
+   * The scene is measured every second or two. The tabs are redrawn only when the
+   * dot changes colour: redrawing them each time would move a button out from under
+   * a click.
+   */
+  private onDeviceChange(): void {
+    const level = this.deviceLevel();
+    this.toggle.classList.toggle("slow-frames", level === "slow");
+    if (this.panelOpen) {
+      if (level !== this.shownDeviceLevel) {
+        this.renderTabs();
+      }
+      this.renderDevice();
+    }
+  }
+
+  private renderDevice(): void {
+    const body = this.bodies?.device;
+    if (!body || !this.monitor || this.tab !== "device") {
+      return;
+    }
+    body.replaceChildren(...deviceTab({ state: this.monitor.state, usage: this.monitor.usage }));
+  }
+
+  /** For costing a geometry's values: how big the selected object is drawn. */
+  private perfContext() {
+    const selection = this.selection;
+    const camera = selection?.view.camera();
+    if (!selection || !camera) {
+      return null;
+    }
+    const object = selection.pick.object;
+    const height = selection.view.canvas.clientHeight || selection.view.canvas.height;
+    const parameters = (object as THREE.Mesh).geometry as THREE.BufferGeometry & {
+      parameters?: { radius?: number; tube?: number };
+    };
+    const { radius, tube } = parameters?.parameters ?? {};
+    return {
+      diameterPx: screenDiameter(object, camera, height, selection.pick.instanceId),
+      tubeShare: typeof radius === "number" && typeof tube === "number" && radius + tube > 0 ? tube / (radius + tube) : undefined,
+    };
+  }
+
   /** A line in the log leads to its object if the scene has it, or else its source. */
   private followEntry(entry: AgentActivity): void {
     const target = entry.targets[0];
@@ -694,6 +841,7 @@ export class Inspector {
         inspect: h("div", { class: "body", attrs: { role: "tabpanel", "data-cts-tab": "inspect" } }),
         compare: h("div", { class: "body", attrs: { role: "tabpanel", "data-cts-tab": "compare" } }),
         agent: h("div", { class: "body", attrs: { role: "tabpanel", "data-cts-tab": "agent" } }),
+        device: h("div", { class: "body", attrs: { role: "tabpanel", "data-cts-tab": "device" } }),
       };
       this.unsaved = h("div", { class: "unsaved" });
       this.unsaved.hidden = true;
@@ -707,6 +855,7 @@ export class Inspector {
           this.bodies.inspect,
           this.bodies.compare,
           this.bodies.agent,
+          this.bodies.device,
           this.unsaved,
           this.statusLine,
         ]
@@ -718,6 +867,7 @@ export class Inspector {
     this.renderInspect();
     this.renderCompare();
     this.renderAgent();
+    this.renderDevice();
     this.showTab();
     this.showUnsaved();
     this.showStatus();
@@ -749,6 +899,9 @@ export class Inspector {
     // Drawn now, so what it shows is current, and so it can ask whether the MCP server is on.
     if (this.tab === "agent") {
       this.renderAgent();
+    }
+    if (this.tab === "device") {
+      this.renderDevice();
     }
   }
 
@@ -784,6 +937,9 @@ export class Inspector {
               h("span", { class: `dot ${this.agent.connected ? "on" : ""}` }),
             ]),
           ]
+        : []),
+      ...(this.monitor
+        ? [tab("device", "Device", [h("span", { class: `dot ${(this.shownDeviceLevel = this.deviceLevel())}`, attrs: { "data-cts-device-dot": this.shownDeviceLevel } })])]
         : []),
       h("span", { class: "spacer" }),
       h(
@@ -824,10 +980,17 @@ export class Inspector {
     const object = pick.object;
     const resolution = pick.resolution;
 
+    // Stays at the top of the panel while the rest scrolls (see .title in the styles), so
+    // what is selected is always in view. Without a name, where it was made says what it is.
+    const madeIn = resolution?.sourceRef.function;
     body.replaceChildren(
-      h("div", { class: "title" }, [
+      h("div", { class: "title", attrs: { "data-cts-title": "" } }, [
         h("span", { class: "kind", text: kindOf(object) }),
-        object.name ? h("span", { class: "name mono", text: object.name }) : null,
+        object.name
+          ? h("span", { class: "name mono", text: object.name, title: object.name })
+          : madeIn
+            ? h("span", { class: "made mono", text: `from ${madeIn}()` })
+            : null,
       ])
     );
 
@@ -898,6 +1061,17 @@ export class Inspector {
         body.append(this.calledFromSection(trace));
       }
 
+      // Where it was made, as precisely as known: plain code's own record, or the JSX element.
+      const origin = made ?? stamp;
+      body.append(
+        this.usagesSection({
+          file: origin?.file ?? ref.file,
+          line: origin?.line ?? ref.line,
+          ...(origin?.column !== undefined ? { column: origin.column } : {}),
+          frames: trace.map((frame) => ({ name: frame.name, ...(frame.calledAt ? { calledAt: frame.calledAt } : {}) })),
+        })
+      );
+
       if (pick.instanceId !== null && resolution.readonly) {
         body.append(this.instanceSection(pick, ref.args));
       } else if (Object.keys(ref.args ?? {}).length > 0) {
@@ -936,6 +1110,11 @@ export class Inspector {
         body.append(h("div", { class: "parents mono", text: `in ${parents.join(" › ")}` }));
       }
     }
+
+    if (this.live?.object !== object || this.live.instanceId !== pick.instanceId) {
+      this.live = new LiveWatch(object, pick.instanceId);
+    }
+    body.append(this.liveSection());
 
     const performance = this.performanceSection(selection);
     if (performance) {
@@ -1421,6 +1600,276 @@ export class Inspector {
       }
     });
     return details;
+  }
+
+  // ── Every line that uses it ────────────────────────────────────────────────
+
+  private usagesFor(request: UsagesRequest): Promise<UsagesAnswer> {
+    const key = JSON.stringify(request);
+    let pending = this.usagesCache.get(key);
+    if (!pending) {
+      pending = fetch(USAGES_PATH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+      })
+        .then(async (response) => {
+          const payload = (await response.json()) as UsagesAnswer | { error?: string };
+          // A refusal, such as from a dev server that isn't this one's, is said in words.
+          return response.ok && "status" in payload
+            ? payload
+            : { status: "not_found" as const, reason: ("error" in payload && payload.error) || `The dev server answered ${response.status}.` };
+        })
+        .catch((error) => ({ status: "not_found" as const, reason: errorText(error) }));
+      // Kept for the objects looked at lately, not every one of a long session.
+      if (this.usagesCache.size >= 40) {
+        this.usagesCache.delete(this.usagesCache.keys().next().value!);
+      }
+      this.usagesCache.set(key, pending);
+    }
+    return pending;
+  }
+
+  /**
+   * Every line of the project that uses the object: where it was made, the names
+   * it goes by, what each line does with it, and which run every frame. Grouped by
+   * file and function, each line opening in the editor.
+   */
+  private usagesSection(request: UsagesRequest): HTMLElement {
+    const content = h("div", { class: "usages", attrs: { "data-cts-usages": "loading" } }, [
+      h("div", { class: "note", text: "Finding every line that uses it…" }),
+    ]);
+    const headline = h("span", { class: "headline mono" });
+    const section = this.foldable("lines", ["Used in", headline], content);
+    this.usagesShown = null;
+    const selection = this.selection;
+
+    void this.usagesFor(request).then((answer) => {
+      if (this.selection !== selection) {
+        return;
+      }
+      this.usagesShown = answer;
+      content.setAttribute("data-cts-usages", answer.status);
+      if (answer.status !== "ready") {
+        content.replaceChildren(h("div", { class: "note", text: answer.reason }));
+        return;
+      }
+      const files = new Set(answer.usages.map((usage) => usage.file));
+      headline.textContent = `${plural(answer.usages.length, "line")}${files.size > 1 ? ` · ${plural(files.size, "file")}` : ""}`;
+      content.replaceChildren(...this.usageRows(answer));
+    });
+    return section;
+  }
+
+  private usageRows(answer: Extract<UsagesAnswer, { status: "ready" }>): Node[] {
+    const rows: Node[] = [];
+    let file = "";
+    let fn = "";
+    for (const usage of answer.usages) {
+      if (usage.file !== file) {
+        file = usage.file;
+        fn = "";
+        rows.push(h("div", { class: "usage-file mono", text: usage.file }));
+      }
+      if (usage.function !== fn) {
+        fn = usage.function;
+        rows.push(h("div", { class: "usage-fn", text: fn === "(top level)" ? fn : `${fn}()` }));
+      }
+      rows.push(this.usageRow(usage));
+    }
+    if (answer.usages.length <= 1) {
+      rows.push(
+        h("div", {
+          class: "note",
+          text:
+            "No other line uses it by a name that can be followed. In JSX, give the element a ref " +
+            "(ref={meshRef}) and the lines using meshRef.current are listed.",
+        })
+      );
+    }
+    if (answer.truncated) {
+      rows.push(h("div", { class: "note", text: "There are more: only the first few hundred lines are listed." }));
+    }
+    return rows;
+  }
+
+  private usageRow(usage: ObjectUsage): HTMLElement {
+    return h("div", { class: "usage", attrs: { "data-cts-usage": `${usage.file}:${usage.line}` } }, [
+      h("button", {
+        class: "line-no mono",
+        text: String(usage.line),
+        title: `Open ${usage.file}:${usage.line}`,
+        attrs: { type: "button" },
+        on: { click: () => void this.open(usage.file, usage.line, usage.column) },
+      }),
+      h("div", { class: "usage-body" }, [
+        h("div", { class: "usage-code mono", text: usage.code }),
+        h("div", { class: "usage-what" }, [
+          usage.what,
+          usage.when ? h("span", { class: "when", text: usage.when }) : null,
+        ]),
+      ]),
+    ]);
+  }
+
+  // ── Values as they change ───────────────────────────────────────────────────
+
+  private liveSection(): HTMLElement {
+    this.liveElement = h("div", { class: "live", attrs: { "data-cts-live": "" } });
+    this.liveHeadline = h("span", { class: "headline mono" });
+    const section = this.foldable("live", ["Live", this.liveHeadline], this.liveElement);
+    this.renderLive(true);
+    return section;
+  }
+
+  /** The lines that write a value, from those found using the object. */
+  private writersOf(name: string): ObjectUsage[] {
+    const answer = this.usagesShown;
+    if (answer?.status !== "ready") {
+      return [];
+    }
+    return answer.usages.filter((usage) => writesValue(usage.what, name)).slice(0, 3);
+  }
+
+  /** Redraws the live values: a few times a second, while they can be seen. */
+  private renderLive(force = false): void {
+    const element = this.liveElement;
+    const live = this.live;
+    if (!element || !live || (!force && (!element.isConnected || this.livePaused || this.tab !== "inspect"))) {
+      return;
+    }
+    if (!force && !(element.parentElement as HTMLDetailsElement | null)?.open) {
+      return;
+    }
+
+    // Pause readout holds the numbers; Freeze scene holds the app itself.
+    const controls = h("div", { class: "live-controls" }, [
+      h("button", {
+        class: "action",
+        text: this.livePaused ? "Resume readout" : "Pause readout",
+        title: this.livePaused
+          ? "Show the values as they change again"
+          : "Hold these numbers still to read them. The scene keeps running.",
+        attrs: { type: "button", "data-cts-action": "live-pause", "aria-pressed": String(this.livePaused) },
+        on: {
+          click: () => {
+            this.livePaused = !this.livePaused;
+            this.renderLive(true);
+          },
+        },
+      }),
+      h("button", {
+        class: `action${freezer.frozen ? " primary" : ""}`,
+        text: freezer.frozen ? "Unfreeze scene" : "Freeze scene",
+        title: freezer.frozen
+          ? "Let the app's animation run again"
+          : "Stop the app's animation where it is, to look at things that move",
+        attrs: { type: "button", "data-cts-action": "freeze", "aria-pressed": String(freezer.frozen) },
+        on: { click: () => this.player.togglePlay() },
+      }),
+      h("button", {
+        class: "action",
+        text: "Step",
+        title: "Run the app for one frame",
+        attrs: { type: "button", "data-cts-action": "step", ...(freezer.frozen ? {} : { disabled: "" }) },
+        on: { click: () => this.player.stepBy(1) },
+      }),
+    ]);
+    const frozenNote = freezer.frozen
+      ? h("div", {
+          class: "note on",
+          attrs: { "data-cts-frozen": "" },
+          text: "The scene is frozen. Step runs one frame; the bar on the canvas goes back and forward through the last few seconds (← → or , .). Unfreeze lets it run on from where it really was. Animations that follow the clock jump ahead when it runs again.",
+        })
+      : null;
+
+    if (live.frames < 2) {
+      this.liveHeadline!.textContent = "";
+      element.replaceChildren(controls, frozenNote ?? "", h("div", { class: "note", text: "Values show here as the scene draws." }));
+      return;
+    }
+
+    const values = live.values();
+    const changing = values.filter((value) => value.changing);
+    this.liveHeadline!.textContent = changing.length > 0 ? `${plural(changing.length, "value")} changing` : "nothing changing";
+
+    const rows: Node[] = [
+      controls,
+      ...(frozenNote ? [frozenNote] : []),
+      h("div", { class: "note", text: `The last ${live.seconds.toFixed(1)} s, ${plural(live.frames, "frame")}.` }),
+    ];
+    for (const value of changing) {
+      const writers = this.writersOf(value.name);
+      rows.push(
+        h("div", { class: "live-row", attrs: { "data-cts-live-value": value.name } }, [
+          h("div", { class: "live-name mono", text: value.name }),
+          h("div", { class: "live-now mono", text: valueText(value.name, value.last) }),
+          sparkline(value.samples),
+          h("div", { class: "live-range mono", text: `${valueText(value.name, value.min)} … ${valueText(value.name, value.max)}` }),
+          writers.length > 0
+            ? h(
+                "div",
+                { class: "live-writers" },
+                writers.flatMap((usage, index) => [
+                  index > 0 ? ", " : "written at ",
+                  this.sourceLink(usage.file, usage.line, usage.column),
+                  ` in ${usage.function}${usage.when ? ` · ${usage.when}` : ""}`,
+                ])
+              )
+            : null,
+        ])
+      );
+    }
+    const steady = values.length - changing.length;
+    rows.push(
+      h("div", {
+        class: "note",
+        text:
+          changing.length === 0
+            ? `None of its ${values.length} values changed. If it moves, something above it may be what changes.`
+            : `${plural(steady, "other value")} didn't change.`,
+      })
+    );
+    element.replaceChildren(...rows);
+  }
+
+  /**
+   * For an assistant: an object's values over the next frames. The object asked
+   * about, or the one selected, or the first pointed at.
+   */
+  private async sampleValues(query: Extract<BridgeQuery, { kind: "sample_values" }>): Promise<LiveSample | { status: string; reason: string }> {
+    const target = query.target ? findRefs(this.discovery, query.target)[0] : (this.selection ?? this.pointing[0] ?? null);
+    if (!target) {
+      return {
+        status: query.target ? "not_found" : "nothing_selected",
+        reason: query.target
+          ? `No object made at ${query.target.file}:${query.target.line} is in the scene.`
+          : "Nothing is selected or pointed at. Pass a target, or ask the developer to select the object.",
+      };
+    }
+    const seconds = Math.min(5, Math.max(0.2, typeof query.seconds === "number" ? query.seconds : 2));
+    const watch = new LiveWatch(target.pick.object, target.pick.instanceId);
+    const stop = this.discovery.onFrame((view) => {
+      if (view === target.view) {
+        watch.sample();
+      }
+    });
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    stop();
+
+    const values = watch.values(20);
+    const label = labelOf(target);
+    return {
+      status: "ready",
+      object: label.where ? `${label.what} at ${label.where}` : label.what,
+      frames: watch.frames,
+      seconds: Number(watch.seconds.toFixed(2)),
+      changing: values.filter((value) => value.changing),
+      steady: values.filter((value) => !value.changing).length,
+      ...(freezer.frozen
+        ? { note: "The developer has frozen the scene in the inspector, so nothing changed while watched. Ask them to unfreeze it." }
+        : {}),
+    };
   }
 
   /** What drawing the object costs: the answer to "why is this slow?" */

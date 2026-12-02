@@ -2,6 +2,9 @@ import type * as THREE from "three";
 import type { StampedProp, StampedValue } from "@click-to-source-3d/shared";
 import { editSourceMany } from "@click-to-source-3d/core/devtools";
 import { h } from "./dom.js";
+import { formatCount } from "./format.js";
+import { adviceFor, segmentKind } from "./perf.js";
+import { nativeFrame } from "./freeze.js";
 import { PreviewSession, type ValuePreview } from "./preview.js";
 import { draftOf, parseDraft, sliderRange, sliderText, type SliderRange } from "./values.js";
 
@@ -20,6 +23,16 @@ type Draft = {
   range: SliderRange | null;
   initial: string;
   preview: ValuePreview | null;
+  /** Shows what the value costs now, for a geometry setting that changes it. */
+  perf: (() => void) | null;
+};
+
+/** What the panel knows about the selected object's place in the scene, for costing values. */
+export type PerfContext = {
+  /** How many pixels across the object is drawn now. */
+  diameterPx: number | null;
+  /** A torus's tube as a share of its width. */
+  tubeShare?: number;
 };
 
 export type EditorHost = {
@@ -28,6 +41,8 @@ export type EditorHost = {
   redraw(): void;
   /** The set of unsaved values changed. */
   changed(): void;
+  /** The selected object's size on screen, when known. */
+  perf?(): PerfContext | null;
 };
 
 function errorText(error: unknown): string {
@@ -49,6 +64,11 @@ export class ValueEditors {
   private readonly fields = new Map<string, Draft[]>();
   private session: PreviewSession | null = null;
   private saving = false;
+  /**
+   * Every cost line in the panel. A geometry has one triangle count for all its
+   * settings, so a change to any of them redraws them all.
+   */
+  private readonly costLines = new Set<() => void>();
 
   constructor(private readonly host: EditorHost) {}
 
@@ -56,6 +76,7 @@ export class ValueEditors {
   begin(object: THREE.Object3D | null): void {
     this.revert();
     this.fields.clear();
+    this.costLines.clear();
     this.session = object ? new PreviewSession(object) : null;
   }
 
@@ -114,7 +135,11 @@ export class ValueEditors {
     }
 
     const literal = literalOf(file, value);
-    const draft: Draft = { key, literal, file, prop, value, input, slider, range, initial, preview };
+    const costLine = this.costLine(prop, index, preview, input);
+    if (costLine) {
+      this.costLines.add(costLine.update);
+    }
+    const draft: Draft = { key, literal, file, prop, value, input, slider, range, initial, preview, perf: costLine ? () => this.redrawCosts() : null };
     this.fields.set(literal, [...(this.fields.get(literal) ?? []), draft]);
 
     input.addEventListener("input", () => {
@@ -158,11 +183,95 @@ export class ValueEditors {
     input.addEventListener("keydown", onKey);
     slider?.addEventListener("keydown", onKey);
 
+    costLine?.update();
+
     return h("div", { class: "value" }, [
       input,
       slider,
       value.via ? h("div", { class: "via mono", text: `${value.via} · line ${value.line}` }) : null,
+      costLine?.element ?? null,
     ]);
+  }
+
+  private redrawCosts(): void {
+    for (const update of this.costLines) {
+      update();
+    }
+  }
+
+  /**
+   * Under a geometry setting that changes its cost, such as a sphere's segments: the
+   * triangles at the value now, and the value it needs at the size it is drawn, with
+   * a button to use that. Amber when it is far more than needed.
+   */
+  private costLine(
+    prop: StampedProp,
+    index: number,
+    preview: ValuePreview | null,
+    input: HTMLInputElement
+  ): { element: HTMLElement; update: () => void } | null {
+    const geometry = prop.name === "args" && preview?.paramName ? this.session?.geometryOf() : null;
+    const kind = geometry ? segmentKind(geometry.type, preview!.paramName!) : null;
+    if (!geometry || !kind) {
+      return null;
+    }
+
+    const element = h("div", { class: "cost mono", attrs: { "data-cts-cost": `${prop.element}.${preview!.paramName}` } });
+    const session = this.session!;
+    let pending = false;
+
+    const draw = () => {
+      pending = false;
+      const value = Number(input.value);
+      if (!Number.isFinite(value)) {
+        element.replaceChildren();
+        return;
+      }
+      const context = this.host.perf?.() ?? null;
+      const triangles = session.trianglesWith(index, value);
+      const parts: Array<Node | string> = [];
+      if (triangles !== null) {
+        parts.push(`${formatCount(triangles * geometry.instances)} triangles`);
+      }
+
+      let level: "ok" | "heavy" = "ok";
+      if (context?.diameterPx) {
+        const advice = adviceFor(kind, value, context.diameterPx, {
+          tubeShare: context.tubeShare,
+          bent: geometry.bent,
+        });
+        level = advice.level;
+        parts.push(` · ${advice.reason}`);
+        if (advice.level !== "ok" && advice.recommended !== value) {
+          const fewer = session.trianglesWith(index, advice.recommended);
+          parts.push(
+            h("button", {
+              class: "use",
+              text: `Use ${advice.recommended}`,
+              title: fewer !== null ? `${formatCount(fewer * geometry.instances)} triangles` : undefined,
+              attrs: { type: "button", "data-cts-use": String(advice.recommended) },
+              on: {
+                click: () => {
+                  input.value = String(advice.recommended);
+                  input.dispatchEvent(new Event("input"));
+                },
+              },
+            })
+          );
+        }
+      }
+      element.className = `cost mono ${level}`;
+      element.replaceChildren(...parts);
+    };
+
+    // At most once a frame, however fast a slider moves.
+    const update = () => {
+      if (!pending) {
+        pending = true;
+        nativeFrame(draw);
+      }
+    };
+    return { element, update };
   }
 
   /**
@@ -175,6 +284,7 @@ export class ValueEditors {
   }
 
   private track(draft: Draft): void {
+    draft.perf?.();
     const changed = draft.input.value !== draft.initial;
     draft.input.classList.toggle("dirty", changed);
 
@@ -190,6 +300,7 @@ export class ValueEditors {
 
   private resetOne(draft: Draft): void {
     draft.input.value = draft.initial;
+    draft.perf?.();
     draft.input.classList.remove("dirty");
     if (draft.slider && typeof draft.value.value === "number") {
       draft.slider.value = String(draft.value.value);
@@ -210,6 +321,7 @@ export class ValueEditors {
     const had = this.drafts.size > 0;
     for (const draft of [...this.drafts.values()]) {
       draft.input.value = draft.initial;
+      draft.perf?.();
       draft.input.classList.remove("dirty");
       if (draft.slider && typeof draft.value.value === "number") {
         draft.slider.value = String(draft.value.value);
