@@ -52,7 +52,7 @@
   "dependencies": {
     "@click-to-source-3d/core": "0.2.1",
     "@click-to-source-3d/shared": "0.2.1",
-    "zustand": "^5.0.14"
+    "zustand": "^5.1.0"
   },
   "peerDependencies": {
     "@react-three/fiber": "^9.0.0",
