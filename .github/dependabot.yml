@@ -1,0 +1,19 @@
+# Opens a pull request when a dependency has a security fix or a new version, so
+# known problems in what the packages install are noticed without anyone looking.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # Test and build tools move together and only affect this repository.
+      dev-dependencies:
+        dependency-type: development
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
