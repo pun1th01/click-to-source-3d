@@ -88,7 +88,9 @@ export type SourceEditErrorCode =
   | "LOCATION_NOT_FOUND"
   | "AMBIGUOUS_LOCATION"
   | "STALE_LOCATION"
-  | "UNSUPPORTED_VALUE";
+  | "UNSUPPORTED_VALUE"
+  /** The file isn't one the running page loads, so it isn't edited from the page. */
+  | "NOT_WRITABLE";
 
 /** The dev-server endpoint that opens a file at a line in the editor. */
 export const OPEN_IN_EDITOR_PATH = "/__cts/open";
@@ -327,7 +329,12 @@ export type BridgeQuery =
   /** Outlines objects on the developer's screen; an empty list clears them. */
   | { kind: "highlight_objects"; targets: ObjectRef[]; seconds?: number }
   /** A picture of the main canvas, as the developer sees it. */
-  | { kind: "capture_canvas"; maxSize?: number };
+  | { kind: "capture_canvas"; maxSize?: number }
+  /**
+   * An object's values over the next frames: which change, and between what. The
+   * object given, or else the one selected, or else the first pointed at.
+   */
+  | { kind: "sample_values"; target?: ObjectRef; seconds?: number };
 
 /** Where an assistant reports itself and each tool call it makes. */
 export const AGENT_REPORT_PATH = "/__cts/agent/report";
@@ -486,79 +493,18 @@ export type McpSetupStatus = {
   assistant: string | null;
 };
 
-export const MCP_SERVER_NAME = "click-to-source";
-export const MCP_PACKAGE = "@click-to-source-3d/mcp";
+/** The longest object name passed on to an assistant or shown in a list. */
+export const MAX_SCENE_TEXT = 120;
 
 /**
- * The entry that starts the MCP server, for an assistant's config file.
- *
- * `npx -y <package>` runs the copy installed in the project when there is one,
- * and fetches it otherwise, so the entry works from the repository root of a
- * monorepo whose app is further down. On Windows, MCP clients spawn commands
- * without a shell, and npx is a .cmd script there, so it goes through `cmd /c`.
+ * Text from the scene as it is passed on: an object's name, which a model file
+ * downloaded from anywhere can set to anything, kept to a length that can name
+ * something but can't carry a page of instructions.
  */
-export function mcpServerEntry(platform: string): { command: string; args: string[] } {
-  const run = ["npx", "-y", MCP_PACKAGE];
-  return platform === "win32"
-    ? { command: "cmd", args: ["/c", ...run] }
-    : { command: run[0], args: run.slice(1) };
+export function sceneText(text: string): string {
+  return text.length > MAX_SCENE_TEXT ? `${text.slice(0, MAX_SCENE_TEXT)}…` : text;
 }
 
-export type McpMergeResult =
-  | { status: "added"; text: string }
-  | { status: "already" }
-  | { status: "invalid"; reason: string };
-
-/**
- * Adds the server to an MCP config file's text, or starts one.
- *
- * An existing entry of the same name is left as it is: the developer may have
- * changed it. A file that isn't valid JSON is never rewritten; the caller says
- * what to add by hand instead. `vscode` is VS Code's own format, which calls the
- * list `servers` and wants each entry to say how it is reached.
- */
-export function mergeMcpConfig(
-  existing: string | null,
-  platform: string,
-  format: "standard" | "vscode" = "standard"
-): McpMergeResult {
-  const key = format === "vscode" ? "servers" : "mcpServers";
-  let config: Record<string, unknown> = {};
-
-  if (existing !== null && existing.replace(/^\uFEFF/, "").trim() !== "") {
-    try {
-      config = JSON.parse(existing.replace(/^\uFEFF/, "")) as typeof config;
-    } catch (error) {
-      return { status: "invalid", reason: (error as Error).message };
-    }
-    if (typeof config !== "object" || config === null || Array.isArray(config)) {
-      return { status: "invalid", reason: "it is not a JSON object" };
-    }
-  }
-
-  const servers = config[key] ?? {};
-  if (typeof servers !== "object" || servers === null || Array.isArray(servers)) {
-    return { status: "invalid", reason: `its "${key}" is not an object` };
-  }
-  if (MCP_SERVER_NAME in servers) {
-    return { status: "already" };
-  }
-
-  const entry = mcpServerEntry(platform);
-  config[key] = {
-    ...servers,
-    [MCP_SERVER_NAME]: format === "vscode" ? { type: "stdio", ...entry } : entry,
-  };
-  return { status: "added", text: `${JSON.stringify(config, null, 2)}\n` };
-}
-
-/** Whether an MCP config file's text registers the server. */
-export function registersMcpServer(text: string, format: "standard" | "vscode" = "standard"): boolean {
-  try {
-    const config = JSON.parse(text.replace(/^\uFEFF/, "")) as Record<string, unknown>;
-    const servers = config?.[format === "vscode" ? "servers" : "mcpServers"];
-    return typeof servers === "object" && servers !== null && MCP_SERVER_NAME in servers;
-  } catch {
-    return false;
-  }
-}
+export * from "./mcpConfig.js";
+export * from "./device.js";
+export * from "./usages.js";
