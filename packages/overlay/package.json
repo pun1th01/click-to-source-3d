@@ -61,7 +61,7 @@
     "three": ">=0.150.0"
   },
   "devDependencies": {
-    "@react-three/fiber": "^9.7.0",
+    "@react-three/fiber": "^9.8.2",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.4",
     "@types/three": "^0.170.0",
