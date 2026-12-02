@@ -124,7 +124,7 @@ describe("init", () => {
     // At the repository root, where an assistant is started.
     expect(JSON.parse(readFileSync(path.join(root, ".mcp.json"), "utf8"))).toEqual({
       mcpServers: {
-        "click-to-source": { command: "npx", args: ["-y", "@click-to-source-3d/mcp"] },
+        "click-to-source": { command: "npx", args: ["-y", `@click-to-source-3d/mcp@${VERSION}`] },
       },
     });
   });
@@ -157,7 +157,7 @@ describe("init", () => {
     // MCP clients spawn without a shell, and npx is a .cmd script on Windows.
     expect(JSON.parse(readFileSync(path.join(root, ".mcp.json"), "utf8")).mcpServers["click-to-source"]).toEqual({
       command: "cmd",
-      args: ["/c", "npx", "-y", "@click-to-source-3d/mcp"],
+      args: ["/c", "npx", "-y", `@click-to-source-3d/mcp@${VERSION}`],
     });
   });
 
@@ -672,7 +672,7 @@ describe("assistants", () => {
 
     expect(JSON.parse(readFileSync(path.join(root, ".cursor/mcp.json"), "utf8")).mcpServers["click-to-source"]).toEqual({
       command: "npx",
-      args: ["-y", "@click-to-source-3d/mcp"],
+      args: ["-y", `@click-to-source-3d/mcp@${VERSION}`],
     });
   });
 
@@ -684,7 +684,7 @@ describe("assistants", () => {
 
     expect(JSON.parse(readFileSync(path.join(root, ".vscode/mcp.json"), "utf8"))).toEqual({
       servers: {
-        "click-to-source": { type: "stdio", command: "npx", args: ["-y", "@click-to-source-3d/mcp"] },
+        "click-to-source": { type: "stdio", command: "npx", args: ["-y", `@click-to-source-3d/mcp@${VERSION}`] },
       },
     });
   });
@@ -707,8 +707,42 @@ describe("assistants", () => {
     await init(flags({ mcp: true }), fakeIo(dir).io);
 
     const written = JSON.parse(readFileSync(path.join(root, ".vscode/mcp.json"), "utf8"));
-    expect(Object.keys(written.servers)).toEqual(["other", "click-to-source"]);
+    expect(Object.keys(written.servers).sort()).toEqual(["click-to-source", "other"]);
     expect(written.inputs).toEqual([]);
+  });
+
+  // VS Code's file often has comments, and a rewrite would lose them.
+  it("adds to VS Code's file around its comments, and keeps its tabs", async () => {
+    const dir = project();
+    mkdirSync(path.join(root, ".vscode"));
+    writeFileSync(path.join(root, ".vscode/mcp.json"), '{\n\t// mine\n\t"servers": {\n\t\t"db": { "type": "stdio", "command": "db" },\n\t},\n}\n');
+
+    await init(flags({ mcp: true }), fakeIo(dir).io);
+
+    const text = readFileSync(path.join(root, ".vscode/mcp.json"), "utf8");
+    expect(text).toContain("\t// mine\n");
+    expect(text).toContain('\t\t"db": { "type": "stdio", "command": "db" },');
+    expect(text).toContain(`\t\t"click-to-source": {\n\t\t\t"type": "stdio",`);
+  });
+
+  // An entry 0.2.0 wrote ran whatever version npm had last; it is brought up to this one.
+  it("updates the entry an earlier version wrote, and leaves one someone changed", async () => {
+    const dir = project();
+    writeFileSync(path.join(root, ".mcp.json"), JSON.stringify({ mcpServers: { "click-to-source": { command: "npx", args: ["-y", "@click-to-source-3d/mcp"] } } }, null, 2));
+    const { io, output } = fakeIo(dir);
+
+    await init(flags({ mcp: true }), io);
+
+    expect(JSON.parse(readFileSync(path.join(root, ".mcp.json"), "utf8")).mcpServers["click-to-source"].args).toEqual([
+      "-y",
+      `@click-to-source-3d/mcp@${VERSION}`,
+    ]);
+    expect(output()).toContain("Updated the MCP server in");
+
+    const mine = JSON.stringify({ mcpServers: { "click-to-source": { command: "node", args: ["mine.js"] } } });
+    writeFileSync(path.join(root, ".mcp.json"), mine);
+    await init(flags({ mcp: true }), fakeIo(dir).io);
+    expect(readFileSync(path.join(root, ".mcp.json"), "utf8")).toBe(mine);
   });
 });
 
@@ -842,7 +876,7 @@ describe("pieces", () => {
     const merged = mergeMcpConfig(JSON.stringify({ mcpServers: { other: { command: "x" } } }), "linux");
     expect(merged.status === "added" && JSON.parse(merged.text).mcpServers).toEqual({
       other: { command: "x" },
-      "click-to-source": { command: "npx", args: ["-y", "@click-to-source-3d/mcp"] },
+      "click-to-source": { command: "npx", args: ["-y", `@click-to-source-3d/mcp@${VERSION}`] },
     });
 
     expect(mergeMcpConfig("{ nope", "linux").status).toBe("invalid");

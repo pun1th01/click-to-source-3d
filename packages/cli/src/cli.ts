@@ -287,11 +287,15 @@ function registerMcp(root: string, io: Io): boolean {
   for (const { file, format } of mcpConfigFiles(root)) {
     const merged = mergeMcpConfig(existsSync(file) ? readFileSync(file, "utf8") : null, io.platform, format);
     const where = path.relative(io.cwd, file) || path.basename(file);
-    if (merged.status === "added") {
+    if (merged.status === "added" || merged.status === "updated") {
       mkdirSync(path.dirname(file), { recursive: true });
       writeFileSync(file, merged.text);
       written.push(where);
-      io.log(`✔ Registered the MCP server in ${where}`);
+      io.log(
+        merged.status === "added"
+          ? `✔ Registered the MCP server in ${where}`
+          : `✔ Updated the MCP server in ${where} to this version`
+      );
     } else if (merged.status === "already") {
       io.log(`✔ ${where} already registers the MCP server`);
     } else {

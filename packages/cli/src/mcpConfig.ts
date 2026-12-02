@@ -1,13 +1,24 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { mcpServerEntry as entryFor } from "@click-to-source-3d/shared";
+
+/** The plugin and the MCP server are released with this, in lockstep, so its version is theirs. */
+const VERSION = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
 
 // The entry and how it is merged are shared with the inspector's button, which writes
 // the same files, so that both always write the same thing.
-export { MCP_PACKAGE, MCP_SERVER_NAME, mergeMcpConfig, type McpMergeResult } from "@click-to-source-3d/shared";
+export { MCP_PACKAGE, MCP_SERVER_NAME, type McpMergeResult } from "@click-to-source-3d/shared";
+import { mergeMcpConfig as merge } from "@click-to-source-3d/shared";
 
+/** The entry for this release of the server. */
 export function mcpServerEntry(platform: NodeJS.Platform = process.platform) {
-  return entryFor(platform);
+  return entryFor(platform, VERSION);
+}
+
+/** Registers this release of the server in a config file's text. */
+export function mergeMcpConfig(existing: string | null, platform: string, format: "standard" | "vscode" = "standard") {
+  return merge(existing, platform, format, VERSION);
 }
 
 /** Signs that an assistant is used here, and what to call it. */
