@@ -263,6 +263,35 @@ describe("BridgeHub connections", () => {
     expect(hub.pageCount()).toBe(1);
   });
 
+  // Any socket on the dev server can send a reply event, under `vite --host` one
+  // from the network, so only the connection that was asked may answer.
+  it("takes an answer only from the page that was asked", async () => {
+    const hub = new BridgeHub();
+    const page = channelPage();
+    hub.attach(page.channel, { key: "socket-1", session: "s1" });
+
+    const pending = hub.query({ kind: "list_scene_provenance" }, { timeoutMs: 200 });
+    const { requestId } = page.sent[0];
+
+    expect(hub.handleReply({ requestId, result: { forged: true } }, "socket-2")).toBe(false);
+    hub.handleReply({ requestId, result: { status: "ready" } }, "socket-1");
+
+    expect(await pending).toMatchObject({ status: "answered", result: { status: "ready" } });
+  });
+
+  it("asks with ids that can't be guessed", () => {
+    const hub = new BridgeHub();
+    const page = channelPage();
+    hub.attach(page.channel, { key: "socket-1" });
+
+    void hub.query({ kind: "list_scene_provenance" }, { timeoutMs: 10 });
+    void hub.query({ kind: "list_scene_provenance" }, { timeoutMs: 10 });
+
+    const [first, second] = page.sent.map((envelope) => envelope.requestId);
+    expect(first).toMatch(/^[0-9a-f-]{36}$/);
+    expect(first).not.toBe(second);
+  });
+
 });
 
 describe("BridgeHub.broadcast", () => {

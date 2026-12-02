@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { BridgeQuery } from "@click-to-source-3d/shared";
 
 /**
@@ -39,6 +40,8 @@ type Page = {
 type Pending = {
   resolve: (value: unknown) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** The connection the question went to, which is the only one that may answer it. */
+  key: unknown;
 };
 
 export type QueryOutcome =
@@ -51,7 +54,6 @@ export class BridgeHub {
   private pages = new Map<number, Page>();
   private pending = new Map<string, Pending>();
   private nextPageId = 1;
-  private nextRequestId = 1;
 
   /**
    * Registers a page, replacing any earlier registration of the same
@@ -105,9 +107,16 @@ export class BridgeHub {
     }
   }
 
-  /** Accepts a page's answer to an earlier question. */
-  handleReply(body: { requestId?: string; result?: unknown }): boolean {
-    if (typeof body.requestId !== "string") {
+  /**
+   * Accepts a page's answer to an earlier question.
+   *
+   * `from` is the connection the answer came on. Only the page that was asked may
+   * answer: any socket on the dev server can send a reply event, and under
+   * `vite --host` that includes the network. Request ids are random for the same
+   * reason, so one can't be guessed and answered first.
+   */
+  handleReply(body: { requestId?: string; result?: unknown }, from?: unknown): boolean {
+    if (typeof body?.requestId !== "string") {
       return false;
     }
 
@@ -117,6 +126,10 @@ export class BridgeHub {
       // A reply for a question that already timed out. Dropped rather than
       // treated as an error: the page did nothing wrong.
       return true;
+    }
+
+    if (from !== undefined && waiting.key !== undefined && from !== waiting.key) {
+      return false;
     }
 
     clearTimeout(waiting.timer);
@@ -186,7 +199,7 @@ export class BridgeHub {
       page = pages[0];
     }
 
-    const requestId = `q${this.nextRequestId++}`;
+    const requestId = randomUUID();
     const timeoutMs = options.timeoutMs ?? 5000;
 
     const result = await new Promise<unknown>((resolve) => {
@@ -195,7 +208,7 @@ export class BridgeHub {
         resolve(undefined);
       }, timeoutMs);
 
-      this.pending.set(requestId, { resolve, timer });
+      this.pending.set(requestId, { resolve, timer, key: page.key });
 
       try {
         page.channel.send({ requestId, query });

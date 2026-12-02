@@ -326,15 +326,88 @@ function serializeReplacement(candidate: EditCandidate, newValue: unknown) {
 }
 
 /**
- * The literal starting at a 1-based line and column, outside any hand-written
- * metadata, with the attribute it sits directly in if any.
+ * Why a literal isn't a value to edit, or null when it is one.
+ *
+ * Only what a scene is made from is edited: sizes, colours, names. A module's
+ * name in an `import` or `require` is code, not a value. Changed, it decides what
+ * runs, and in a file the dev server's Node also loads, as a server render does, a
+ * `data:` URL there would run in Node. An object's key names a property rather
+ * than holding a value.
  */
-function findLiteralAt(
+function refusalFor(node: BabelNode, parent: BabelNode | undefined): string | null {
+  if (!parent) {
+    return null;
+  }
+
+  const isSource =
+    ((parent.type === "ImportDeclaration" ||
+      parent.type === "ExportNamedDeclaration" ||
+      parent.type === "ExportAllDeclaration") &&
+      parent.source === node) ||
+    parent.type === "ImportExpression" ||
+    parent.type === "TSExternalModuleReference" ||
+    parent.type === "TSImportType" ||
+    parent.type === "ImportAttribute" ||
+    (parent.type === "CallExpression" && isModuleLoader(parent.callee as BabelNode | undefined));
+
+  if (isSource) {
+    return "it names a module to load, which is code rather than a value";
+  }
+
+  if (
+    (parent.type === "ObjectProperty" ||
+      parent.type === "ObjectMethod" ||
+      parent.type === "ClassProperty" ||
+      parent.type === "ClassMethod" ||
+      parent.type === "ClassPrivateProperty" ||
+      parent.type === "TSPropertySignature" ||
+      parent.type === "TSEnumMember") &&
+    (parent.key === node || parent.id === node)
+  ) {
+    return "it is the name of a property, not its value";
+  }
+
+  return null;
+}
+
+/** `import(...)`, `require(...)`, `require.resolve(...)`, `importScripts(...)`. */
+function isModuleLoader(callee: BabelNode | undefined): boolean {
+  if (!callee) {
+    return false;
+  }
+  if (callee.type === "Import") {
+    return true;
+  }
+  if (callee.type === "Identifier") {
+    return callee.name === "require" || callee.name === "importScripts";
+  }
+  if (callee.type === "MemberExpression") {
+    const object = callee.object as BabelNode | undefined;
+    return object?.type === "Identifier" && object.name === "require";
+  }
+  return false;
+}
+
+type LiteralHit = { node: BabelNode; parent: BabelNode | undefined };
+
+/**
+ * The literal starting at a 1-based line and column, outside any hand-written
+ * metadata, with the node it sits directly in.
+ */
+function findLiteralAt(sourceAst: BabelNode, line: number, column: number): LiteralHit | null {
+  return findLiteral(sourceAst, (start) => start.line === line && start.column + 1 === column);
+}
+
+/** The literal starting at a character offset into the parsed text. */
+function findLiteralAtOffset(sourceAst: BabelNode, offset: number): LiteralHit | null {
+  return findLiteral(sourceAst, (_start, node) => node.start === offset);
+}
+
+function findLiteral(
   sourceAst: BabelNode,
-  line: number,
-  column: number
-): { node: BabelNode; parent: BabelNode | undefined } | null {
-  let found: { node: BabelNode; parent: BabelNode | undefined } | null = null;
+  matches: (start: { line: number; column: number }, node: BabelNode) => boolean
+): LiteralHit | null {
+  let found: LiteralHit | null = null;
 
   function visit(value: unknown, parent: BabelNode | undefined) {
     if (found) {
@@ -353,12 +426,7 @@ function findLiteralAt(
     }
 
     const start = value.loc?.start as { line: number; column: number } | undefined;
-    if (
-      start &&
-      start.line === line &&
-      start.column + 1 === column &&
-      isSupportedLiteral(value)
-    ) {
+    if (start && matches(start, value) && isSupportedLiteral(value)) {
       found = { node: value, parent };
       return;
     }
@@ -394,6 +462,47 @@ function hexLike(expected: string, value: unknown): string | null {
  * there, is what keeps a stale position from landing on a different value
  * that happens to start in the same place.
  */
+/**
+ * A string written with the quotes the old one used, so `'red'` becomes `'blue'`
+ * rather than `"blue"`. Anything else is written as serializeValue writes it.
+ */
+function quotedLike(expected: string, value: unknown): string | null {
+  if (typeof value !== "string" || !expected.startsWith("'")) {
+    return null;
+  }
+  const inner = JSON.stringify(value)
+    .slice(1, -1)
+    .replace(/\\"/g, '"')
+    .replace(/'/g, "\\'");
+  return `'${inner}'`;
+}
+
+/** The text a value is written as, in the style of the literal it replaces. */
+function replacementFor(expected: string, value: unknown): string {
+  return hexLike(expected, value) ?? quotedLike(expected, value) ?? serializeValue(value);
+}
+
+/**
+ * The replacement as it can stand where the old literal stood. A negative number
+ * right after a minus sign would read as `--`: `x-1` changed to -2 is `x-(-2)`.
+ */
+function fitted(source: string, start: number, replacement: string): string {
+  return replacement.startsWith("-") && /[-+]$/.test(source.slice(0, start)) ? `(${replacement})` : replacement;
+}
+
+/** The edited file has to parse: whatever was changed, a save never breaks a file. */
+function checkParses(content: string, file: string): string {
+  try {
+    parse(content, { sourceFilename: file, sourceType: "module", plugins: pluginsFor(file) });
+  } catch (error) {
+    throw new SourceEditError(
+      "UNSUPPORTED_VALUE",
+      `That value would leave ${file} unable to parse (${(error as Error).message}), so nothing was saved.`
+    );
+  }
+  return content;
+}
+
 function editAtPosition(source: string, ast: BabelNode, request: EditRequest): string {
   const line = request.line;
   const column = request.column as number;
@@ -420,20 +529,50 @@ function editAtPosition(source: string, ast: BabelNode, request: EditRequest): s
     );
   }
 
+  const refusal = refusalFor(hit.node, hit.parent);
+  if (refusal) {
+    throw new SourceEditError(
+      "UNSUPPORTED_VALUE",
+      `${current} at line ${line}, column ${column} of ${request.file} can't be edited: ${refusal}.`
+    );
+  }
+
   const replacement =
     hit.node.type === "StringLiteral" && hit.parent?.type === "JSXAttribute"
       ? serializeJsxAttributeString(request.newValue)
-      : (hexLike(expected, request.newValue) ?? serializeValue(request.newValue));
+      : fitted(source, range.start, replacementFor(expected, request.newValue));
 
   const magicString = new MagicString(source);
   magicString.overwrite(range.start, range.end, replacement);
-  return magicString.toString();
+  return checkParses(magicString.toString(), request.file);
+}
+
+/** `<script type="module">` blocks written in a page, as the ranges of their code. */
+function moduleScriptsIn(page: string): Array<{ start: number; end: number }> {
+  const blocks: Array<{ start: number; end: number }> = [];
+  const opening = /<script\b([^>]*)>/gi;
+  for (let match = opening.exec(page); match; match = opening.exec(page)) {
+    const attributes = match[1];
+    const start = match.index + match[0].length;
+    const close = page.toLowerCase().indexOf("</script", start);
+    const end = close < 0 ? page.length : close;
+    if (/\btype\s*=\s*["']?module\b/i.test(attributes) && !/\bsrc\s*=/i.test(attributes)) {
+      blocks.push({ start, end });
+    }
+    opening.lastIndex = end;
+  }
+  return blocks;
 }
 
 /**
  * Rewrites a literal in a script written in a page, which is no use to a JavaScript
  * parser as a whole. The position and the text came from parsing that script when
- * it was served, and the text has to still be there.
+ * it was served.
+ *
+ * The page's script is found and parsed again here, and the edit is made only to a
+ * literal that starts at that position in it and still reads as expected. Taking the
+ * caller's word for what is there let any text of the page be replaced, outside a
+ * script or across one. A string is written so it can't end the script it is in.
  */
 function editInPage(source: string, request: EditRequest): string {
   const { line, column, expected } = request;
@@ -451,17 +590,47 @@ function editInPage(source: string, request: EditRequest): string {
     offset = next + 1;
   }
   const start = offset < 0 ? -1 : offset + column - 1;
-
-  if (start < 0 || !source.startsWith(expected, start)) {
-    throw new SourceEditError(
+  const stale = () =>
+    new SourceEditError(
       "STALE_LOCATION",
       `Line ${line}, column ${column} of ${request.file} no longer reads ${expected}. The file has ` +
         "changed since the inspector read it; select the object again."
     );
+
+  const block = moduleScriptsIn(source).find((script) => start >= script.start && start < script.end);
+  if (start < 0 || !block) {
+    throw stale();
   }
 
-  const replacement = hexLike(expected, request.newValue) ?? serializeValue(request.newValue);
-  return source.slice(0, start) + replacement + source.slice(start + expected.length);
+  const code = source.slice(block.start, block.end);
+  let ast: BabelNode;
+  try {
+    ast = parse(code, { sourceType: "module", plugins: pluginsFor("page.js") }) as unknown as BabelNode;
+  } catch {
+    throw new SourceEditError("PARSE_ERROR", `The script at line ${line} of ${request.file} doesn't parse`);
+  }
+
+  const hit = findLiteralAtOffset(ast, start - block.start);
+  if (!hit) {
+    throw stale();
+  }
+  const range = getNodeRange(hit.node);
+  if (code.slice(range.start, range.end) !== expected) {
+    throw stale();
+  }
+  const refusal = refusalFor(hit.node, hit.parent);
+  if (refusal) {
+    throw new SourceEditError(
+      "UNSUPPORTED_VALUE",
+      `${expected} at line ${line}, column ${column} of ${request.file} can't be edited: ${refusal}.`
+    );
+  }
+
+  // `</script` inside a string would end the script there and then.
+  const replacement = fitted(code, range.start, replacementFor(expected, request.newValue)).replace(/</g, "\\u003c");
+  const edited = code.slice(0, range.start) + replacement + code.slice(range.end);
+  checkParses(edited, "page.js");
+  return source.slice(0, block.start) + edited + source.slice(block.end);
 }
 
 export function editSource(source: string, request: EditRequest): string {
@@ -554,9 +723,12 @@ export function editSource(source: string, request: EditRequest): string {
 
   const candidate = locationMatches[0];
   const range = getNodeRange(candidate.valueNode);
-  const replacement = serializeReplacement(candidate, request.newValue);
+  const replacement =
+    candidate.syntax === "jsx-string"
+      ? serializeReplacement(candidate, request.newValue)
+      : fitted(source, range.start, replacementFor(source.slice(range.start, range.end), request.newValue));
   const magicString = new MagicString(source);
 
   magicString.overwrite(range.start, range.end, replacement);
-  return magicString.toString();
+  return checkParses(magicString.toString(), request.file);
 }

@@ -101,6 +101,102 @@ describe("editSource for a script in a page", () => {
       editSource(PAGE, { file: "index.html", line: 4, column: 15, expected: "1.5", newValue: { a: 1 } })
     ).toThrowError(expect.objectContaining({ code: "UNSUPPORTED_VALUE" }));
   });
+
+  // The caller's word for what is at a position used to be enough, so any text of
+  // the page could be replaced, outside a script or across the end of one.
+  it("edits only a literal in a module script, whatever the caller says is there", () => {
+    const page = '<h1>Hello</h1>\n<script type="module">\nconst size = 2;\n</script>\n<script>\nconst classic = 3;\n</script>';
+    const at = (line: number, column: number, expected: string) => () =>
+      editSource(page, { file: "index.html", line, column, expected, newValue: 7 });
+
+    expect(at(1, 5, "Hello")).toThrowError(expect.objectContaining({ code: "STALE_LOCATION" }));
+    expect(at(3, 14, "2;\n</script")).toThrowError(expect.objectContaining({ code: "STALE_LOCATION" }));
+    expect(at(6, 17, "3")).toThrowError(expect.objectContaining({ code: "STALE_LOCATION" }));
+    expect(at(3, 14, "2")()).toBe(page.replace("size = 2", "size = 7"));
+  });
+
+  it("writes a string that can't end the script it is in", () => {
+    const result = edit(5, '"hello"', "</script><img src=x onerror=alert(1)>");
+
+    expect(result).not.toContain("</script><img");
+    expect(result).toContain('"\\u003c/script>\\u003cimg src=x onerror=alert(1)>"');
+  });
+
+  it("refuses to change what a script imports", () => {
+    const page = '<script type="module">\nimport * as THREE from "three";\n</script>';
+
+    expect(() =>
+      editSource(page, { file: "index.html", line: 2, column: 24, expected: '"three"', newValue: "data:text/javascript,1" })
+    ).toThrowError(expect.objectContaining({ code: "UNSUPPORTED_VALUE" }));
+  });
+});
+
+describe("editSource changes values, never code", () => {
+  const at = (source: string, expected: string, newValue: unknown, file = "a.js") =>
+    editSource(source, {
+      file,
+      line: 1,
+      column: source.indexOf(expected) + 1,
+      expected,
+      newValue,
+    });
+
+  // A module's name decides what runs, and in a file Node also loads, a data: URL
+  // there would run in Node.
+  it.each([
+    ['import x from "three";', '"three"'],
+    ['export * from "./a.js";', '"./a.js"'],
+    ['export { x } from "./a.js";', '"./a.js"'],
+    ['const m = import("./a.js");', '"./a.js"'],
+    ['const fs = require("fs");', '"fs"'],
+    ['const p = require.resolve("fs");', '"fs"'],
+    ['importScripts("./w.js");', '"./w.js"'],
+  ])("refuses the module in %s", (source, expected) => {
+    expect(() => at(source, expected, "data:text/javascript,1")).toThrowError(
+      expect.objectContaining({ code: "UNSUPPORTED_VALUE", message: expect.stringContaining("names a module") })
+    );
+  });
+
+  it("refuses a property's name, and edits its value", () => {
+    expect(() => at('const o = { "a": 1 };', '"a"', "__proto__")).toThrowError(
+      expect.objectContaining({ message: expect.stringContaining("name of a property") })
+    );
+    expect(at('const o = { "a": 1 };', "1", 2)).toBe('const o = { "a": 2 };');
+  });
+
+  it("still edits a path that is a value, such as a texture's", () => {
+    expect(at('loader.load("rock.png");', '"rock.png"', "moss.png")).toBe('loader.load("moss.png");');
+  });
+});
+
+describe("editSource never breaks a file", () => {
+  const at = (source: string, expected: string, newValue: unknown, from = 0) =>
+    editSource(source, {
+      file: "a.js",
+      line: 1,
+      column: source.indexOf(expected, from) + 1,
+      expected,
+      newValue,
+    });
+
+  // `x-1` with 1 changed to -2 used to be written `x--2`, which doesn't parse.
+  it("keeps a negative number apart from a minus or plus before it", () => {
+    expect(at("const y = x-1;", "1", -2)).toBe("const y = x-(-2);");
+    expect(at("const y = x+1;", "1", -2)).toBe("const y = x+(-2);");
+    expect(at("const y = x - 1;", "1", -2)).toBe("const y = x - -2;");
+    expect(at("const y = [1];", "1", -2)).toBe("const y = [-2];");
+  });
+
+  it("keeps a string's quotes", () => {
+    expect(at("const c = 'red';", "'red'", "it's \"blue\"")).toBe("const c = 'it\\'s \"blue\"';");
+    expect(at('const c = "red";', '"red"', "blue")).toBe('const c = "blue";');
+  });
+
+  it("keeps a string's quotes when edited by name", () => {
+    expect(editSource("const color = 'red';", { file: "a.js", line: 1, argName: "color", newValue: "blue" })).toBe(
+      "const color = 'blue';"
+    );
+  });
 });
 
 describe("editSource keeps a colour as it was written", () => {

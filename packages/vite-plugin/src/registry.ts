@@ -20,8 +20,10 @@ export function announceDevServer(
   const full: DevServerEntry = { ...entry, pid: process.pid, startedAt: Date.now() };
 
   try {
-    mkdirSync(directory, { recursive: true });
-    writeFileSync(file, JSON.stringify(full, null, 2));
+    // Readable by this user only, where the system allows it: the MCP server
+    // ignores announcements it didn't write itself.
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    writeFileSync(file, JSON.stringify(full, null, 2), { mode: 0o600 });
   } catch {
     // Not fatal: the MCP server can still be pointed at the dev server with
     // CTS_DEV_SERVER.

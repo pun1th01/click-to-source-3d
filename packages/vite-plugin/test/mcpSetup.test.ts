@@ -68,7 +68,7 @@ describe("turning on the MCP server", () => {
 
     turnOnMcp(app, "linux");
 
-    expect(Object.keys(json(".mcp.json").mcpServers)).toEqual(["other", "click-to-source"]);
+    expect(Object.keys(json(".mcp.json").mcpServers).sort()).toEqual(["click-to-source", "other"]);
     expect(json(".mcp.json").extra).toBe(1);
   });
 
@@ -83,16 +83,43 @@ describe("turning on the MCP server", () => {
   });
 
   // VS Code's own file often has comments, which a rewrite would lose.
-  it("never rewrites a file it can't read, and says which and why", () => {
+  it("adds to a file with comments, keeping them", () => {
     mkdirSync(path.join(repo, ".vscode"));
-    const commented = '{\n  // my servers\n  "servers": {}\n}\n';
-    writeFileSync(path.join(repo, ".vscode/mcp.json"), commented);
+    writeFileSync(path.join(repo, ".vscode/mcp.json"), '{\n  // my servers\n  "servers": {}\n}\n');
 
     const status = turnOnMcp(app, "linux");
 
-    expect(readFileSync(path.join(repo, ".vscode/mcp.json"), "utf8")).toBe(commented);
+    const text = readFileSync(path.join(repo, ".vscode/mcp.json"), "utf8");
+    expect(text.startsWith('{\n  // my servers\n  "servers": {\n    "click-to-source": {')).toBe(true);
+    expect(status.written).toEqual([".mcp.json", ".vscode/mcp.json"]);
+    expect(status.problems).toEqual([]);
+  });
+
+  it("never rewrites a file it can't read, and says which and why", () => {
+    mkdirSync(path.join(repo, ".vscode"));
+    const broken = '{\n  "servers": { oops }\n}\n';
+    writeFileSync(path.join(repo, ".vscode/mcp.json"), broken);
+
+    const status = turnOnMcp(app, "linux");
+
+    expect(readFileSync(path.join(repo, ".vscode/mcp.json"), "utf8")).toBe(broken);
     expect(status.written).toEqual([".mcp.json"]);
     expect(status.problems).toEqual([{ file: ".vscode/mcp.json", reason: expect.any(String) }]);
+  });
+
+  // The plugin passes its version: the entry starts the server released with it.
+  it("pins the entry to the plugin's version, and offers to update an older one", () => {
+    writeFileSync(
+      path.join(repo, ".mcp.json"),
+      JSON.stringify({ mcpServers: { "click-to-source": { command: "npx", args: ["-y", "@click-to-source-3d/mcp"] } } })
+    );
+
+    expect(mcpSetupStatus(app, "9.9.9").registered).toEqual([]);
+
+    const status = turnOnMcp(app, "linux", "9.9.9");
+
+    expect(json(".mcp.json").mcpServers["click-to-source"].args).toEqual(["-y", "@click-to-source-3d/mcp@9.9.9"]);
+    expect(status).toMatchObject({ registered: [".mcp.json"], written: [".mcp.json"] });
   });
 
   it("refuses a file whose list of servers isn't one", () => {

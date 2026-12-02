@@ -40,6 +40,8 @@ export const DEFAULT_ALLOWED_EXTENSIONS = [
 export type FileRequestOptions = {
   allowedExtensions: readonly string[];
   allowedOrigins: readonly string[];
+  /** Whether a Host header names this server; see checkCaller. */
+  isAllowedHost?: (host: string) => boolean;
   /**
    * Callers reachable from outside this machine are refused unless this is
    * set. See isLoopbackRemote for why the default is closed.
@@ -56,6 +58,15 @@ export type FileRequestOptions = {
    * every such file was refused: the panel named it and could not edit it.
    */
   allowedRoots?: readonly string[];
+  /**
+   * Why a file may not be written, or null when it may. Checked after the path
+   * and extension rules, with the file's absolute path.
+   *
+   * The plugin allows only what the browser page has loaded: the files a scene
+   * is made from. Without it, any source file under the root could be edited,
+   * vite.config.js and files in node_modules among them, which Node runs.
+   */
+  canWrite?: (absolutePath: string) => string | null;
 };
 
 /**
@@ -106,9 +117,9 @@ function isLoopbackRemote(request: IncomingMessage): boolean {
  */
 export function isLoopbackAddress(address: string | undefined): boolean {
   if (typeof address !== "string" || address.length === 0) {
-    // A socket with no address is a stand-in rather than a real connection;
-    // in-process tests reach the handler this way.
-    return true;
+    // A socket reports no address once it has closed. Nothing about where it came
+    // from is known then, so it isn't taken to be this machine.
+    return false;
   }
 
   // IPv4, IPv4-mapped IPv6, and IPv6 loopback respectively.
@@ -169,7 +180,12 @@ function isAllowedOrigin(
  */
 export function checkCaller(
   request: IncomingMessage,
-  options: { allowedOrigins: readonly string[]; allowRemote?: boolean }
+  options: {
+    allowedOrigins: readonly string[];
+    allowRemote?: boolean;
+    /** Whether a Host header names this server. Not checked when absent. */
+    isAllowedHost?: (host: string) => boolean;
+  }
 ): { status: number; error: string } | null {
   if (!options.allowRemote && !isLoopbackRemote(request)) {
     return { status: 403, error: "Remote request rejected" };
@@ -179,7 +195,60 @@ export function checkCaller(
     return { status: 403, error: "Cross-origin request rejected" };
   }
 
+  // DNS rebinding: a site's own name, pointed at this machine, makes the browser
+  // treat this server as that site, and every request is then same-origin to it.
+  // The Host header still carries the site's name. Vite refuses such hosts itself
+  // from 5.4.12 and 6.0.9; this covers the earlier versions the plugin supports.
+  const host = request.headers.host;
+  if (options.isAllowedHost && typeof host === "string" && host.length > 0 && !options.isAllowedHost(host)) {
+    return { status: 403, error: "Host not allowed" };
+  }
+
   return null;
+}
+
+/**
+ * The hostname of a Host header: `localhost:5173` is `localhost`, `[::1]:5173` is `::1`.
+ */
+export function hostnameOf(host: string): string {
+  const trimmed = host.trim().toLowerCase();
+  if (trimmed.startsWith("[")) {
+    return trimmed.slice(1, trimmed.indexOf("]") < 0 ? undefined : trimmed.indexOf("]"));
+  }
+  const colon = trimmed.lastIndexOf(":");
+  return colon < 0 ? trimmed : trimmed.slice(0, colon);
+}
+
+/**
+ * Whether a Host header names this server: this machine by any of its names or
+ * addresses, a name the server was started with, or one the developer allowed in
+ * `server.allowedHosts`, where a leading dot allows every subdomain too.
+ */
+export function makeHostCheck(
+  allowedHosts: true | readonly string[] | undefined,
+  ownNames: () => readonly string[]
+): (host: string) => boolean {
+  return (host) => {
+    if (allowedHosts === true) {
+      return true;
+    }
+    const name = hostnameOf(host);
+    if (
+      name === "localhost" ||
+      name.endsWith(".localhost") ||
+      name === "::1" ||
+      /^127\.\d+\.\d+\.\d+$/.test(name) ||
+      // An address rather than a name can't be rebound.
+      /^\d+\.\d+\.\d+\.\d+$/.test(name) ||
+      name.includes(":")
+    ) {
+      return true;
+    }
+    const allowed = [...(allowedHosts ?? []), ...ownNames()].map((entry) => entry.toLowerCase());
+    return allowed.some((entry) =>
+      entry.startsWith(".") ? name === entry.slice(1) || name.endsWith(entry) : name === entry
+    );
+  };
 }
 
 function sendJson(
@@ -195,14 +264,64 @@ function sendJson(
   response.end(body);
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+/**
+ * The most a request body may hold. A save of 256 edits is a few kilobytes, and an
+ * agent's report a few more; anything near this is a mistake or an attack, and is
+ * refused before it is held in memory whole.
+ */
+export const MAX_BODY_BYTES = 1024 * 1024;
+
+export class BodyTooLargeError extends Error {
+  constructor() {
+    super("request body too large");
+    this.name = "BodyTooLargeError";
+  }
+}
+
+/** The request's body as text, refused once it passes MAX_BODY_BYTES. */
+export async function readBodyText(request: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
+  let size = 0;
 
   for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > MAX_BODY_BYTES) {
+      // Read to the end and thrown away, so the refusal reaches a client still
+      // sending, which a reply mid-upload would reset. Past a much larger size
+      // the connection is simply dropped.
+      if (size > MAX_DRAINED_BYTES) {
+        request.destroy();
+        throw new BodyTooLargeError();
+      }
+      chunks.length = 0;
+      continue;
+    }
+    chunks.push(buffer);
   }
 
-  const body = Buffer.concat(chunks).toString("utf8");
+  if (size > MAX_BODY_BYTES) {
+    throw new BodyTooLargeError();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** Past this, an oversized body isn't read to its end before it is refused. */
+const MAX_DRAINED_BYTES = 32 * 1024 * 1024;
+
+/** 413 for a body over the limit, 400 for any other body that can't be used. */
+function sendBodyError(response: ServerResponse, error: unknown): void {
+  if (error instanceof BodyTooLargeError) {
+    // The rest of the body was never read, so the connection can't carry another request.
+    response.setHeader("Connection", "close");
+    sendJson(response, 413, { error: "Request body too large" });
+    return;
+  }
+  sendJson(response, 400, { error: "Invalid request body" });
+}
+
+async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+  const body = await readBodyText(request);
 
   if (!body) {
     throw new Error("empty request body");
@@ -387,14 +506,23 @@ async function resolveSafePath(
  * Falls back to a direct write when the rename is refused — on Windows, by a
  * file another process holds open, such as a sync client.
  */
-async function writeAtomically(file: string, content: string): Promise<void> {
+async function writeAtomically(requested: string, content: string): Promise<void> {
+  // A link is followed to the file it names, as an editor's save does. Renaming
+  // over the link itself would replace it with a copy, and the file it pointed at
+  // would never change. resolveSafePath has already checked where it leads.
+  const file = await fs.realpath(requested).catch(() => requested);
   const temporary = path.join(
     path.dirname(file),
     `.${path.basename(file)}.cts-${process.pid}-${Date.now()}.tmp`
   );
 
   try {
-    await fs.writeFile(temporary, content, "utf8");
+    // The new file takes the old one's permissions, which a rename would otherwise drop.
+    const mode = (await fs.stat(file).catch(() => null))?.mode;
+    await fs.writeFile(temporary, content, { encoding: "utf8", ...(mode !== undefined ? { mode } : {}) });
+    if (mode !== undefined) {
+      await fs.chmod(temporary, mode).catch(() => undefined);
+    }
     await fs.rename(temporary, file);
   } catch {
     await fs.rm(temporary, { force: true }).catch(() => undefined);
@@ -452,8 +580,8 @@ export async function handleOpenRequest(
       throw new Error("invalid request body");
     }
     body = parsed;
-  } catch {
-    sendJson(response, 400, { error: "Invalid request body" });
+  } catch (error) {
+    sendBodyError(response, error);
     return;
   }
 
@@ -545,6 +673,11 @@ async function handleManyEdits(
         sendJson(response, 400, { error: "File type not editable" });
         return;
       }
+      const writeRefusal = options.canWrite?.(filePath) ?? null;
+      if (writeRefusal) {
+        sendJson(response, 403, { error: writeRefusal, code: "NOT_WRITABLE" });
+        return;
+      }
 
       let content = await fs.readFile(filePath, "utf8");
       for (const edit of [...edits].sort(lastFirst)) {
@@ -604,8 +737,8 @@ export async function handleFileRequest(
       return;
     }
     parsedRequest = parseRequestBody(body, operation);
-  } catch {
-    sendJson(response, 400, { error: "Invalid request body" });
+  } catch (error) {
+    sendBodyError(response, error);
     return;
   }
 
@@ -637,6 +770,12 @@ export async function handleFileRequest(
     if (operation === "read") {
       const content = await fs.readFile(filePath, "utf8");
       sendJson(response, 200, { content });
+      return;
+    }
+
+    const writeRefusal = options.canWrite?.(filePath) ?? null;
+    if (writeRefusal) {
+      sendJson(response, 403, { error: writeRefusal, code: "NOT_WRITABLE" });
       return;
     }
 
@@ -676,5 +815,26 @@ export async function handleFileRequest(
     }
 
     sendJson(response, 500, { error: "Filesystem failure" });
+  }
+}
+
+/**
+ * A project file's text, under the same rules as the read endpoint: inside the
+ * root or Vite's `server.fs.allow`, an allowed extension, not a dotfile. Null for
+ * anything else, or a file that isn't there.
+ */
+export async function readProjectFile(
+  root: string,
+  file: string,
+  options: Pick<FileRequestOptions, "allowedExtensions" | "allowedRoots">
+): Promise<string | null> {
+  if (!isEditableFile(file, options.allowedExtensions)) {
+    return null;
+  }
+  try {
+    const filePath = await resolveSafePath(root, file, [root, ...(options.allowedRoots ?? [])]);
+    return filePath ? await fs.readFile(filePath, "utf8") : null;
+  } catch {
+    return null;
   }
 }

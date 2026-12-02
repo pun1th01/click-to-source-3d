@@ -11,7 +11,7 @@ import {
   WRITE_FILE_PATH,
 } from "@click-to-source-3d/shared";
 import { clickToSource } from "../src/plugin.js";
-import { handleFileRequest } from "../src/middleware.js";
+import { checkCaller, handleFileRequest, hostnameOf, isLoopbackAddress, makeHostCheck } from "../src/middleware.js";
 
 const pluginRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -427,5 +427,66 @@ describe("bridge endpoints answer to the same caller policy", () => {
     });
 
     expect(result.status).not.toBe(403);
+  });
+});
+
+/**
+ * DNS rebinding: a site's own name, pointed at this machine, makes the browser
+ * treat the dev server as that site, so every request is same-origin to it. The
+ * Host header still names the site. Vite refuses such hosts itself from 5.4.12 and
+ * 6.0.9; the plugin checks too, for the earlier versions it supports.
+ */
+describe("the Host a request names", () => {
+  const check = makeHostCheck(["dev.example", ".preview.example"], () => ["my-laptop.lan"]);
+
+  it("allows this machine, by name or address", () => {
+    for (const host of ["localhost:5173", "LOCALHOST", "app.localhost:3000", "127.0.0.1:5173", "[::1]:5173", "192.168.1.4:5173"]) {
+      expect(check(host)).toBe(true);
+    }
+  });
+
+  it("allows the names the server was started with, or the developer allowed", () => {
+    expect(check("my-laptop.lan:5173")).toBe(true);
+    expect(check("dev.example")).toBe(true);
+    expect(check("preview.example")).toBe(true);
+    expect(check("pr-12.preview.example:443")).toBe(true);
+  });
+
+  it("refuses any other name", () => {
+    for (const host of ["evil.example", "localhost.evil.example:5173", "dev.example.evil.example", "xpreview.example"]) {
+      expect(check(host)).toBe(false);
+    }
+  });
+
+  it("allows everything when the developer said so", () => {
+    expect(makeHostCheck(true, () => [])("anything.example")).toBe(true);
+  });
+
+  it("reads the name out of a Host header", () => {
+    expect(hostnameOf("Example.com:8080")).toBe("example.com");
+    expect(hostnameOf("[::1]:5173")).toBe("::1");
+    expect(hostnameOf("localhost")).toBe("localhost");
+  });
+
+  it("refuses a request whose Host isn't allowed, after the other checks", () => {
+    const request = {
+      headers: { host: "evil.example:5173" },
+      socket: { remoteAddress: "127.0.0.1" },
+    } as unknown as IncomingMessage;
+
+    expect(checkCaller(request, { allowedOrigins: [], isAllowedHost: check })).toEqual({
+      status: 403,
+      error: "Host not allowed",
+    });
+    expect(checkCaller(request, { allowedOrigins: [] })).toBeNull();
+  });
+});
+
+describe("a connection with no address", () => {
+  // A socket reports no address once it has closed. Nothing is known about it then.
+  it("isn't taken to be this machine", () => {
+    expect(isLoopbackAddress(undefined)).toBe(false);
+    expect(isLoopbackAddress("")).toBe(false);
+    expect(isLoopbackAddress("127.0.0.1")).toBe(true);
   });
 });

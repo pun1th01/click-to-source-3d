@@ -69,7 +69,11 @@ function readText(file: string): string | null {
 
 const shown = (root: string, file: string) => path.relative(root, file).split(path.sep).join("/");
 
-export function mcpSetupStatus(viteRoot: string): McpSetupStatus {
+/**
+ * Whether the server is registered, and where. With `version`, an entry this tool
+ * wrote for another version doesn't count, so the button offers to update it.
+ */
+export function mcpSetupStatus(viteRoot: string, version?: string): McpSetupStatus {
   const root = workspaceRootOf(viteRoot);
   return {
     // By name: a path would put the developer's home directory on screen.
@@ -77,7 +81,7 @@ export function mcpSetupStatus(viteRoot: string): McpSetupStatus {
     registered: configFiles(root)
       .filter(({ file, format }) => {
         const text = readText(file);
-        return text !== null && registersMcpServer(text, format);
+        return text !== null && registersMcpServer(text, format, version);
       })
       .map(({ file }) => shown(root, file)),
     written: [],
@@ -87,14 +91,18 @@ export function mcpSetupStatus(viteRoot: string): McpSetupStatus {
 }
 
 /** Registers the server in every file an assistant here reads. Changes nothing already there. */
-export function turnOnMcp(viteRoot: string, platform: string = process.platform): McpSetupStatus {
+export function turnOnMcp(
+  viteRoot: string,
+  platform: string = process.platform,
+  version?: string
+): McpSetupStatus {
   const root = workspaceRootOf(viteRoot);
   const written: string[] = [];
   const problems: McpSetupStatus["problems"] = [];
 
   for (const { file, format } of configFiles(root)) {
-    const merged = mergeMcpConfig(readText(file), platform, format);
-    if (merged.status === "added") {
+    const merged = mergeMcpConfig(readText(file), platform, format, version);
+    if (merged.status === "added" || merged.status === "updated") {
       mkdirSync(path.dirname(file), { recursive: true });
       writeFileSync(file, merged.text);
       written.push(shown(root, file));
@@ -103,5 +111,5 @@ export function turnOnMcp(viteRoot: string, platform: string = process.platform)
     }
   }
 
-  return { ...mcpSetupStatus(viteRoot), written, problems };
+  return { ...mcpSetupStatus(viteRoot, version), written, problems };
 }
