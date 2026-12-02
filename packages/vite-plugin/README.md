@@ -54,6 +54,8 @@ Every option is optional; `clickToSource()` on its own is the intended setup.
 | `stampSource` | `true` | Records where objects come from. In JSX, it stamps each element that becomes a three.js object with its file, component, line, column and literal props, into `userData.__ctsSource`, skipping DOM and SVG tags. In plain code, see [Plain three.js](#plain-threejs). `false` turns off everything that touches your code. `"always"` also stamps JSX in production builds, which publishes your file layout to visitors; you almost certainly do not want it. |
 | `bridge` | `true` | Lets an out-of-process client — the MCP server an AI assistant runs — ask the open page about its scene, over Vite's own HMR websocket. |
 | `allowRemote` | `false` | Serves the endpoints to callers beyond this machine. Turn on only on a network you control. |
+| `device` | `true` | Reads this computer's processor, memory and graphics cards, and measures what the scene uses, for the Device tab and an AI assistant. `false` turns it off. |
+| `exclude` | none | Files to leave exactly as written: globs relative to the Vite root, or regular expressions, as Vite's `createFilter` takes them. Their objects show no source. For code that must stay as written, such as a function turned into text and run as an inline worker. |
 | `allowedOrigins` | the dev server's | Extra browser origins allowed to call the endpoints. |
 | `allowedExtensions` | source types | File extensions the endpoints may read and edit. |
 
@@ -113,7 +115,20 @@ present. A `WebGPURenderer` is found too.
   that led to the object with their values; every prop written for the object and its
   geometry and material, in any file, literals as editable fields; **Uses**, the helpers behind it,
   and the numbers in them; **Numbers**, the rest of the function's; an instance's transform;
-  what the object costs to draw; mesh details.
+  what the object costs to draw; mesh details. What is selected stays pinned at the top
+  of the panel as it scrolls.
+- **Used in** — every line of the project that uses the object, grouped by file and
+  function, following its variable, class fields, properties, other names, React refs,
+  the call that made it out of a helper, and functions it is passed to across files.
+  Lines that run every frame, on an event or on a timer say so. Read from your code by
+  `POST /__cts/usages`.
+- **Live** — the object's values that change as the scene animates (transform, an
+  instance's placement, material values, uniforms, morph targets, `userData` numbers),
+  each with its range over the last 4 seconds, a small graph, and the line that writes it.
+- **Player** — a pause button on the canvas; paused, a bar to go back and forward through
+  the last 10 seconds (two seconds or one frame at a time, or the timeline), and play on
+  from where the app really was. Going back is a replay of recorded transforms; the app's
+  own `requestAnimationFrame` calls are held while paused.
 - **Live preview** — a slider or a typed number or colour changes the live object at once,
   rebuilding a geometry from its `parameters` when the value is one of its `args`, unless your
   code has changed the geometry since, which a rebuild would lose. Nothing is written until
@@ -122,6 +137,10 @@ present. A `WebGPURenderer` is found too.
 - **Pointer** — the pointer button, or Shift+click in inspect mode, marks objects
   for an AI assistant, which reads them through the MCP server's `get_selection`.
   The button shows only while an assistant is connected or something is marked.
+- **Device tab** — this computer's processor, memory and graphics cards, read by the dev
+  server, the card the browser draws with, and what the scene uses on it, with frame
+  time. An assistant is told the same. Under a curved geometry's segments, the
+  triangles that value makes and the value the object needs at its size on screen.
 - **Agent tab** — who is connected, what is pointed at, and every tool call. With no
   assistant connected, a **Turn on MCP server** button registers the server in
   `.mcp.json` at the repository's root, and in `.cursor/mcp.json` and `.vscode/mcp.json`
@@ -154,6 +173,10 @@ inside Vite's `server.fs.allow` — in a monorepo, the workspace.
     /__cts/agent/report  an assistant saying it is here, and what it just did
     /__cts/mcp           whether the MCP server is registered for an assistant (GET),
                          and registering it (POST), for the Agent tab's button
+    /__cts/usages        every line that uses the object made at a position (POST);
+                         reads only what /__cts/read-file would
+    /__cts/device        this computer and what the scene uses on it (GET), for the
+                         MCP server's get_device_info
 
 An edit by position names the literal's line, column and current text; if the
 text there has changed, it is refused with `STALE_LOCATION`. Files are written

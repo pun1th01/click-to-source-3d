@@ -20,6 +20,21 @@ npx click-to-source-3d init
 
 ![The inspector on a terrain made by plain three.js code: the line that made it, the calls that led there with their values, its geometry and material, and the noise function behind it](docs/assets/inspector-three.png)
 
+**New in 0.2.1**
+
+- **[Used in](#see-every-line-that-uses-it):** every line of your project that touches the object, not
+  only where it was made, marked when it runs every frame, on an event or on a timer.
+- **[Live values](#watch-values-change-frame-by-frame):** the values that change as the scene animates,
+  each with a graph and the line that writes it.
+- **[The player](#watch-values-change-frame-by-frame):** pause the scene, go back and forward through the
+  last 10 seconds, step a frame at a time, and play on.
+- **[Device info](#let-your-assistant-know-your-computer):** your processor, memory and graphics card,
+  and what the scene uses on them, shown to you and told to your AI assistant.
+- **[Segment advice](#get-the-right-number-of-segments):** how many segments a sphere or cylinder needs
+  at the size it is drawn, with a button to use that number.
+- Security hardening, bug fixes, and three new tools for assistants. The
+  [changelog](CHANGELOG.md#021) has everything.
+
 **On this page**
 
 - [Install](#install)
@@ -169,6 +184,9 @@ npm run dev -w @click-to-source-3d/examples
 | Point your assistant at an object | **Shift+click** it in inspect mode |
 | Leave inspect mode | **Esc** |
 | Close the panel | **Esc** again, or the **×** |
+| Pause the whole scene | The **⏸** button beside the inspect button |
+| Go back or forward, while paused | **⏪ ⏩** or **← →** two seconds, **⏮ ⏭** or **, .** one frame, or drag the timeline |
+| Play again | **▶**, **K** or **Space** |
 
 In inspect mode your clicks go to the inspector, so your app's own click handlers
 don't fire. Everything goes back to normal when you leave it.
@@ -229,6 +247,80 @@ on, so `fbm(x * 0.08, z * 0.08) * 6` is three fields you can change. Top-level c
 function to look in, so there it means the statements that use what the object was
 made from: the loop that moves a geometry's vertices with a noise function counts.
 
+### See every line that uses it
+
+Where an object was made is one line, and the bug is usually in another: the loop that
+moves it, the handler that hides it, the function it was handed to. **Used in** lists every
+line of your project that touches the object, grouped by file and function, each with its
+line number (click to open it), the code itself, and what it does there:
+
+```
+src/world.js
+  buildWorld()   18  const rock = createRock(1.6, "#8a8f98");   gets it from createRock(), held as rock
+                 19  rock.position.set(7, 3, 7);                calls position.set()
+                 20  scene.add(rock);                           added to scene
+  animate()      42  rock.rotation.y += 0.01;                   changes rotation.y · every frame
+```
+
+It follows the object wherever it goes:
+
+- **Under the names that hold it.** Its variable, a class field such as `this.rock`, a
+  property such as `parts.rock`, and another name it is given (`const same = rock`).
+- **Out of the function that made it,** to the call that made this very object, when a
+  helper makes many.
+- **Into functions it is passed to,** in other files too.
+- **For JSX, through its `ref`.** For `<mesh ref={meshRef}>`, the lines using
+  `meshRef.current`, such as inside `useFrame`.
+
+Lines that run **every frame** (in `requestAnimationFrame`, `setAnimationLoop` or
+`useFrame`), **on an event** (`addEventListener`) or **on a timer** say so.
+
+It reads your code, so it follows names, not values. An object put into an array, or
+reached only through one, is listed where it goes in and no further.
+
+![Used in for a crab that walks along a beach: three lines in its useFrame callback move it, each marked every frame, and the line that made it](docs/assets/used-in.png)
+
+### Watch values change frame by frame
+
+**Live** shows the selected object's values that are changing as the scene animates. For
+each one it shows the value now, its range over the last few seconds, a small graph, and
+the line that writes it, from **Used in**. It covers:
+
+- position, rotation and scale, and where it is in the world
+- one instance's placement in an InstancedMesh
+- material values and shader uniforms such as `uTime`
+- morph targets
+- numbers kept in `userData`
+
+![Live for the walking crab: six values changing, each with its value now, its range and a small graph](docs/assets/live-values.png)
+
+**Pause readout** holds these numbers still so you can read them; the scene keeps running.
+
+**The player** on the canvas, beside the inspect button, works like a video player, with
+nothing selected. **⏸** pauses the whole scene. Paused, it opens into a bar:
+
+- **⏪ / ⏩** go back or forward two seconds, **⏮ / ⏭** a frame, and the timeline drags
+  through the last 10 seconds. The time shows how far back you are, such as `−2.4 s`.
+- **▶** plays on from where the app really was, not from the moment you were looking at.
+- Keys while paused: **← / →** two seconds, **, / .** a frame, **K** or **Space** to play.
+
+![The scene paused 8.3 seconds back: the player bar along the bottom of the canvas, with its timeline](docs/assets/player.png)
+
+Going back is a replay. Your app's code only runs forward, so while the scene plays the
+plugin records where every object was, frame by frame: position, rotation, scale and
+whether it shows, and the instances of small InstancedMeshes. Paused, it puts objects back
+as they were at the moment you pick, and click to source works on them there. Playing puts
+everything back as the app left it. Forward goes as far as now; from now, **⏭** runs the app
+one real frame. Cameras aren't replayed, so you can look around while paused. Materials,
+shader uniforms and geometry aren't recorded and show as they are now. A scene with over
+5,000 objects isn't recorded, and pause and step still work.
+
+**Freeze scene** in Live does the same as **⏸**: it stops your app's animation where it is, so
+a moving object can be clicked and looked at in place, and **Step** runs it one frame at a
+time. It holds back the app's `requestAnimationFrame`, which three's `setAnimationLoop` and
+React Three Fiber are built on. Timers keep running, and an animation that follows the clock
+jumps ahead when it runs again. Closing the panel leaves a paused scene paused.
+
 ### Change a value
 
 The panel lists the values written for the object, its geometry and its material, wherever
@@ -282,6 +374,32 @@ the geometry and material below it can be edited as usual.
 Open **Performance** in the panel. It shows what the object costs to draw: triangles,
 draw calls, vertices, geometry memory, each texture's size and estimated memory,
 whether it casts shadows, and its share of the frame.
+
+### Let your assistant know your computer
+
+The **Device** tab shows your computer as the dev server reads it: the processor, the
+memory, and the graphics card the browser actually draws with. A laptop with two cards
+usually draws the browser with the built-in one. It also shows what the scene uses on it:
+triangles, draw calls, texture and geometry memory, and how long a frame takes.
+
+![The Device tab: the processor, memory and built-in graphics of the laptop, and the scene using 678,801 triangles in 36 draw calls at 42 frames a second](docs/assets/device-tab.png)
+
+An AI assistant is told the same (see below). Knowing the machine it is writing for, it can
+keep what it adds to what that machine handles, rather than writing a scene that slows or
+crashes it. Nothing sets limits: the assistant judges from the specs. The one warning is a
+fact, not a rule: when frames take longer than 33 ms, the tab's dot, a red ring on the canvas
+button, and the assistant's next answer all say frames are slow.
+
+### Get the right number of segments
+
+Under a curved geometry's segments, such as a sphere's, the panel shows how many triangles
+that value makes and how many segments the object needs at the size it is drawn: a sphere
+40 pixels across looks the same with 16 segments as with 128. When a value is far more than
+needed it turns amber, with a button to use the recommended one. Fewer than recommended is left
+alone, since a faceted look is often on purpose. The recommendation changes with the camera: an
+object seen closer needs more.
+
+![A crab whose shell is a sphere of 64 by 48 segments, 6,016 triangles: drawn 66 pixels across, 28 and 14 are as smooth, with a button to use each](docs/assets/segment-advice.png)
 
 ### Compare two objects
 
@@ -414,6 +532,9 @@ the log.
 | tool | what it does |
 |---|---|
 | `get_selection` | Reads what you are pointing at and have selected |
+| `get_device_info` | Reads your computer's specs and what the scene uses on it |
+| `find_usages` | Reads every line that uses an object, and which run every frame |
+| `sample_values` | Watches an object's values change over a few seconds |
 | `edit_parameter` | Changes one value in your source |
 | `get_canvas_screenshot` | Looks at the scene as you see it |
 | `highlight_object` | Outlines objects on your screen to show you what it means |
@@ -443,6 +564,8 @@ clickToSource({
 | `inspector` | on | `false` turns the inspector off. An object sets `hotkey` and `button`. |
 | `bridge` | on | `false` cuts off AI assistants from the running page. |
 | `stampSource` | on | `false` stops recording where objects come from. |
+| `device` | on | `false` stops reading your computer's specs and measuring the scene. |
+| `exclude` | none | Files to leave exactly as written, as globs such as `'src/workers/**'` or regular expressions. For code turned into text and run elsewhere, like an inline worker. |
 | `allowRemote` | off | Lets other machines use the endpoints under `vite --host`. Only turn this on for a network you control. |
 | `allowedOrigins` | the dev server's | Extra browser origins allowed to call the endpoints. |
 | `allowedExtensions` | source files | File types that can be read and edited. |
@@ -450,6 +573,20 @@ clickToSource({
 The [plugin's README](packages/vite-plugin/) has the details.
 
 ## Upgrading
+
+### From 0.2.0
+
+Update the plugin, and the assistant tools if you use them. Nothing changes in your
+config or your app.
+
+```bash
+npm install -D @click-to-source-3d/vite-plugin@latest @click-to-source-3d/mcp@latest
+```
+
+The plugin and the MCP server need to be on the same version. Your assistant's config now
+names the server's version, so it can't drift: open the **Agent** tab and press **Turn on MCP
+server** once more (or run `npx click-to-source-3d init --mcp`), which updates the entry
+0.2.0 wrote. Then restart your assistant so it starts the new server.
 
 ### From 0.1.6
 
@@ -612,6 +749,15 @@ was first put in. Passed to a helper and changed there, it isn't connected to th
 **Costs are worked out, not measured.** The Performance section adds up what the object asks
 of the GPU if all of it is on screen, before shadow passes. Texture memory is an estimate.
 
+**The player replays positions, not your app.** Going back puts objects where they were;
+it doesn't run your code backwards. Variables, timers and physics in your app stay where
+they are, which is why playing goes on from where the app really was. Materials, uniforms
+and geometry aren't recorded, so they show as they are now.
+
+**Used in follows names in your code.** An object reached only through an array, a map or
+an event payload is listed where it goes in and no further, and an assistant's
+`find_usages` has the same limit.
+
 **Scene addresses don't detect a regenerated world.** They survive a remount, but if your
 world is rebuilt with different placements, the same address names a different object.
 
@@ -660,6 +806,7 @@ You only install one: the plugin, which `init` does for you.
 | 8 | One command, no wiring, for R3F | done — `0.1.5` |
 | 8.5 | Point an assistant at meshes, the Agent tab, live previews | done — `0.1.6` |
 | 9 | Plain three.js, nothing tagged, and no setup at all | done — `0.2.0` |
+| 9.5 | Every line that uses an object, live values, the player, device info, segment advice | done — `0.2.1` |
 
 The full plan is in
 [`docs/roadmap/`](docs/roadmap/Click-to-Source_Implementation_Plan_0.1.5-0.2.0.pdf), and what

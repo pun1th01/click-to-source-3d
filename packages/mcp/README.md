@@ -101,6 +101,15 @@ call.
 The developer and their screen — these need the app open:
 
     get_selection            what they are pointing at, and have selected
+    find_usages              every line that uses an object, not only where it was made:
+                             what each does with it and which run every frame, followed
+                             through returns and calls across files
+    sample_values            an object's values over a few seconds: which change, and
+                             between what, for a bug in something computed each frame
+    get_device_info          their computer's processor, memory and graphics card, and
+                             what the scene uses on it; call it before adding geometry,
+                             textures, lights or shaders, and judge from it. Every other
+                             tool's answer says when frames are slow
     highlight_object         outline objects to show them what you mean
     get_canvas_screenshot    see the scene as they do
 

@@ -2,6 +2,154 @@
 
 All packages are versioned in lockstep.
 
+## 0.2.1
+
+New ways to find a bug in a scene, an assistant that knows your computer, and security and
+reliability fixes from a review of 0.2.0. Nothing changes in your config.
+
+### Every line that uses an object
+
+The panel used to show where an object was made and the statements setting its values.
+**Used in** now lists every line of the project that touches it, grouped by file and
+function, each with its line number, its code, what it does there (`changes rotation.y`,
+`passed to animate()`, `added to scene`, `calls dispose()`), and when it runs (`every
+frame`, `on click`, `on a timer`). It follows the object:
+
+- under every name that holds it: a variable, a class field, a property, another name
+  it is given, and for JSX, its `ref`
+- out of the function that made it, to the call that made this very object
+- into functions it is passed to, across files
+
+The MCP server's new `find_usages` tool gives an assistant the same list.
+
+### Values as they change, frame by frame
+
+**Live** shows which of the selected object's values change as the scene animates. Each
+has its value now, its range over the last few seconds, a small graph, and the line that
+writes it. It covers:
+
+- the transform, and where it is in the world
+- one instance's placement
+- material values and shader uniforms
+- morph targets
+- numbers in `userData`
+
+**Pause readout** holds the numbers still while the scene runs on. **Freeze scene** stops the
+app's own animation where it is, and **Step** runs it one frame at a time, each click one
+frame.
+
+**The player** on the canvas works like a video player, with nothing selected. Paused, it
+opens into a bar that goes back and forward two seconds or a frame at a time, with a timeline
+to drag through the last 10 seconds, and keys (← → , . K). Going back is a replay of what
+was recorded while the scene played: where each object was, frame by frame. Playing goes
+on from where the app really was. Closing the panel leaves a paused scene paused. The new `sample_values` tool lets an assistant watch
+values over a few seconds, for a bug in something computed every frame.
+
+### Also
+
+- **The panel's scrollbars** are slim and rounded, in the panel's own colours.
+- **The panel ends above the buttons on the canvas**, so a long list of values no longer
+  covers the player. It scrolls inside instead.
+- **What is selected stays at the top of the panel** as you scroll: its kind and name, or
+  for an unnamed object the function that made it (`from Leg()`).
+- **Moving the pointer from the canvas onto the panel no longer lights up the object
+  behind it.** A hover waiting for the next frame put the outline back after it was cleared.
+- **The buttons on the canvas hide when they should.** A style of theirs outranked hiding
+  them, so the pointer button showed even with no assistant to point.
+- **Nothing the inspector does after a frame can make the app's render throw**, whatever
+  the scene holds: a proxy in `userData`, an odd material, a missing matrix.
+- **A `userData` key from a model's extras**, with any characters in it, no longer stops
+  the Live section, and is shortened before an assistant sees it.
+- **Used in stays quick on big files**, and skips one over 1 MB, saying why, rather than
+  hold up the dev server.
+- **The lockfile's `cross-spawn`**, under the MCP SDK, is past a published advisory. It
+  was only in the SDK's client, which the MCP server doesn't use, and new installs already
+  get the fixed version.
+
+- **Refusing an oversized request no longer breaks the connection** for the next
+  request.
+
+### Your assistant knows your computer
+
+- **The Device tab.** The dev server reads your computer's processor, memory and graphics
+  cards, with their memory, using the system's own tools, with nothing extra installed. The
+  page says which card the browser actually draws with. The tab shows them, with what the
+  scene uses: triangles, draw calls, texture and geometry memory, and frame time.
+- **Your assistant is told the same.** A new MCP tool, `get_device_info`, gives it your
+  computer's specs and what the scene uses, and the server's instructions tell it to call
+  it before adding geometry, textures, lights or shaders. There are no limits: it judges
+  from the machine.
+- **Slow frames are flagged.** When a frame takes longer than 33 ms, the tab, the canvas
+  button and every tool's answer say so, so the assistant hears it after the change that
+  caused it.
+- `device: false` turns it off.
+
+### The right number of segments
+
+- Under a curved geometry's segments, the panel shows the triangles that value makes and the
+  value the object needs at the size it is drawn, from edges about 8 pixels long. Far more
+  than needed turns amber, with a button to use the recommended value. Every field of the
+  geometry updates together as you drag.
+
+### Security
+
+None of these could be reached by an ordinary website. Each needed a script already
+running in your dev page, such as one loaded from a CDN, or a program on your computer.
+
+
+- **Saving only changes values in the files your page uses.** Before, a save could
+  rewrite any literal in any source file in the project, including `vite.config.js`, files
+  in `node_modules`, and the module name in an `import` or `require`, which Node runs.
+  Now a save is refused for a file the browser page hasn't loaded or one in
+  `node_modules`, and for a module's name or a property's name anywhere.
+- **Saving into a page's script is checked properly.** The text at the position had to
+  match what the caller said was there, and nothing more, so any text of an HTML page
+  could be replaced. Now only a literal inside a `<script type="module">` can be, and a
+  string is written so it can't end the script.
+- **A malformed request can't stop the dev server.** A POST of `null` to the bridge
+  endpoint stopped it. The bridge endpoints now take only a POST of a JSON object of at
+  most 1 MB, answer anything else with an error, and cap how long a question may wait.
+- **The MCP server only talks to a dev server on this machine, for this project.** The
+  file a dev server leaves to announce itself was trusted wherever it pointed, and when no
+  dev server was running for the assistant's project, another project's was used. Now an
+  announcement must name a local address and, on Linux and macOS, belong to you, and a dev
+  server for an unrelated folder is never used: the assistant is told what is running
+  instead.
+- **Only the page that was asked can answer.** An answer to the assistant's question is
+  taken only from the connection it was sent to, and questions carry random ids.
+- **The `Host` header is checked**, against DNS rebinding, on Vite versions from before
+  Vite began checking it itself (5.4.12 and 6.0.9).
+- **Object names are cut to 120 characters** before an assistant sees them, and the MCP
+  server tells it that names and values from the scene are data, not instructions.
+- **The MCP entry names this version of the server.** `.mcp.json` used to run whatever
+  version was last published. An entry an earlier version wrote is updated by the Agent
+  tab's button or `init --mcp`. One you changed yourself is left alone.
+- **Dependencies updated** past published advisories: the MCP SDK needs 1.32.2 or later.
+  Dependabot now watches for new ones.
+
+### Fixes
+
+- **A negative number next to a minus sign is saved correctly.** `x-1` changed to `-2` was
+  written `x--2`, which doesn't parse; it is now `x-(-2)`. Any save that would leave a file
+  unable to parse is refused, whatever caused it.
+- **A string keeps its quotes**: `'red'` changed to blue is `'blue'`, not `"blue"`.
+- **MCP config files keep their style.** Adding the server kept the file's other entries
+  but rewrote its indentation, and VS Code's `mcp.json` with comments was refused. The
+  entry is now added into the file as it is, keeping its indentation, line endings and
+  comments.
+- **Saving through a symlink** changes the file it points to, and keeps its permissions.
+  It used to replace the link with a copy.
+- **Particles no longer take clicks meant for what is behind them.** Dust, sparks or any
+  `Points` near where you clicked were selected instead of the object you clicked: the
+  4-pixel rule for thin things was measured from the wrong spot for points, so any point
+  within a world unit counted. A point behind the camera could be picked too. Now a point
+  is picked only when the click lands on it.
+
+### New
+
+- **`exclude`**: files to leave exactly as written, as globs or regular expressions. For
+  code that is turned into text and run elsewhere, such as an inline worker.
+
 ## 0.2.0
 
 The plugin now works with plain three.js, with nothing tagged by hand, and setting it up is one
