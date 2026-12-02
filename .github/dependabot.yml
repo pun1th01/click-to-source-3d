@@ -8,6 +8,14 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # React and React DOM must be the same version: updated apart, each one fails on the
+      # mismatch. Listed first, since a dependency goes to the first group it matches.
+      react:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
       # Test and build tools move together and only affect this repository.
       dev-dependencies:
         dependency-type: development
