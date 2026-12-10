@@ -61,7 +61,7 @@
     "@babel/parser": "^7.29.8",
     "@click-to-source-3d/shared": "0.2.1",
     "launch-editor": "^2.14.2",
-    "magic-string": "^0.30.21"
+    "magic-string": "^1.4.5"
   },
   "peerDependencies": {
     "three": ">=0.150.0",
