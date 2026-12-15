@@ -4,7 +4,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/@click-to-source-3d/vite-plugin?color=3cc2b8)](https://www.npmjs.com/package/@click-to-source-3d/vite-plugin)
 [![CI](https://github.com/pun1th01/click-to-source-3d/actions/workflows/ci.yml/badge.svg)](https://github.com/pun1th01/click-to-source-3d/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/github/license/pun1th01/click-to-source-3d?color=3cc2b8)](LICENSE)
-[![Listed on MCP Market](https://img.shields.io/badge/MCP_Market-listed-3cc2b8)](https://mcpmarket.com/server/click-to-source-3d?utm_source=readme&utm_medium=badge)
+[![Listed on MCP Market](docs/assets/mcp-market-badge.svg)](https://mcpmarket.com/server/click-to-source-3d?utm_source=readme&utm_medium=badge)
 
 **Click any mesh in your three.js or React Three Fiber scene to see the line of
 code that made it, the calls that led there, and the helpers it used, such as a
