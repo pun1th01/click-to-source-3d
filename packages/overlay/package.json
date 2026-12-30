@@ -64,10 +64,10 @@
     "@react-three/fiber": "^9.8.2",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@types/three": "^0.187.0",
+    "@types/three": "^0.188.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "three": "^0.187.0",
+    "three": "^0.188.0",
     "vitest": "^5.1.2"
   }
 }
