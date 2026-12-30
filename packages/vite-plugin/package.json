@@ -60,7 +60,7 @@
   "dependencies": {
     "@babel/parser": "^7.29.19",
     "@click-to-source-3d/shared": "0.2.1",
-    "launch-editor": "^2.14.2",
+    "launch-editor": "^3.0.0",
     "magic-string": "^1.5.1"
   },
   "peerDependencies": {
